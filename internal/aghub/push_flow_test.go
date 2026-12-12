@@ -143,7 +143,9 @@ func TestPushFrameStrictness(t *testing.T) {
 	})
 	t.Run("frame above 1 MiB", func(t *testing.T) {
 		p := h.dialPush(t)
-		p.send([]byte(`{"t":"unsub","aid":"` + strings.Repeat("a", 1<<20) + `"}`))
+		p.subscribe(bob, 0)
+		// The hub may close before the whole frame is written.
+		_ = p.ws.Write(context.Background(), websocket.MessageText, []byte(`{"t":"unsub","aid":"`+strings.Repeat("a", 1<<20)+`"}`))
 		p.closedWith(websocket.StatusMessageTooBig)
 	})
 }
@@ -644,5 +646,33 @@ func TestPushNoticeReqRateAndEmptyAck(t *testing.T) {
 	}
 	if a := p.ack(bob.AID(), 5, q.ID); a.num("acked") != 1 {
 		t.Fatalf("an ack of the queued row: %v", a)
+	}
+}
+
+// A connection without an accepted sub may send frames of at most 4 KiB
+// (review L-5); after its first sub the limit is 1 MiB.
+func TestPushPendingReadLimit(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	bob := h.agent(t, "bob")
+	big := func() []byte {
+		ids := make([]string, 700)
+		for i := range ids {
+			ids[i] = strconv.Itoa(1_000_000 + i)
+		}
+		return []byte(`{"t":"defer","aid":"` + bob.AID() + `","ids":[` + strings.Join(ids, ",") + `]}`)
+	}()
+	if len(big) <= 4<<10 {
+		t.Fatalf("the frame is %d bytes", len(big))
+	}
+	p := h.dialPush(t)
+	_ = p.ws.Write(context.Background(), websocket.MessageText, big)
+	p.closedWith(websocket.StatusMessageTooBig)
+
+	p = h.dialPush(t)
+	p.subscribe(bob, 0)
+	p.send(big)
+	p.send(map[string]any{"t": "notice_req", "aid": bob.AID()})
+	if n := p.expect("notice"); n.str("aid") != bob.AID() {
+		t.Fatalf("after a large frame: %v", n)
 	}
 }

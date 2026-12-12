@@ -107,6 +107,10 @@ const (
 	// pushReadLimit is the largest frame a node may send (1 MiB); a larger
 	// one closes the connection with 1009.
 	pushReadLimit = 1 << 20
+	// pushPendingReadLimit is the largest frame a connection without an
+	// accepted sub may send: a sub is well under it, and no frame of an
+	// unauthenticated peer costs the hub a 1 MiB parse (review L-5).
+	pushPendingReadLimit = 4 << 10
 )
 
 // The close codes of the channels (3.1.10).
@@ -506,7 +510,7 @@ func (s *Server) servePush(w http.ResponseWriter, r *http.Request) {
 	s.chans.live.Add(1)
 	defer s.chans.live.Done()
 	c.ws = ws
-	ws.SetReadLimit(pushReadLimit)
+	ws.SetReadLimit(pushPendingReadLimit)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.run()
 }
@@ -781,6 +785,15 @@ func (c *pushConn) onSub(f *subFrame) error {
 		c.ch.counters.pushSubsRefused.Add(1)
 		return c.send(subErrFrame{T: "sub_err", AID: aid, Reason: string(ref.reason), RetryAfter: ref.retryAfter})
 	}
+	// The connection's first accepted sub makes it a subscribed one of its
+	// address, within that budget (3.1.6); a connection that was pending
+	// when the address filled stays pending.
+	if !c.ticket.activate() {
+		c.ch.counters.pushSubsRefused.Add(1)
+		return c.send(subErrFrame{T: "sub_err", AID: aid, Reason: string(wire3.ReasonRateLimited),
+			RetryAfter: uint64(retryPushFull / time.Second)})
+	}
+	c.ws.SetReadLimit(pushReadLimit)
 	if old != nil {
 		c.drop(old)
 	}
@@ -792,7 +805,6 @@ func (c *pushConn) onSub(f *subFrame) error {
 	c.subs[aid] = sub
 	c.ch.counters.pushSubs.Add(1)
 	c.deadline.Stop()
-	c.ticket.active()
 	c.ch.push.claim(sub)
 	// The key history may have changed between the check and the claim; a
 	// key event after the claim reaches this connection by revoke.

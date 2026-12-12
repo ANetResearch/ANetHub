@@ -60,7 +60,7 @@ relaying hub's authority or AID, and the real hub refuses it.
 | `redo` per subscription | 1 per 10 seconds | `err` `rate_limited` |
 | `ack`, `defer`, `unsub` and `notice_req` frames per connection | 20 per second, burst 200 | `err` `rate_limited`, frame not processed; close 4429 after 100 such frames in a row |
 | `notice_req` per subscription | 1 per minute | `err` `rate_limited` |
-| Frame sent by a node | 1 MiB | Close 1009 |
+| Frame sent by a node | 4 KiB before its first accepted `sub`, then 1 MiB | Close 1009 |
 
 Rows committed within 50 milliseconds of each other are sent in one frame. `ack` has the semantics of
 `POST /relay/ack`, delivery confirmations included (an `ack` of rows none of which is queued is answered
@@ -128,7 +128,7 @@ a newer one ends the older with an empty page.
 |---|---|---|
 | Push connections without an accepted `sub`, per hub | 2,000 | 503 `overloaded`, `Retry-After` |
 | Push connections without an accepted `sub`, per client address (IPv4 address or IPv6 /64) | 16 | 429 `rate_limited` |
-| Push connections with an accepted `sub`, per client address | 256 | 429 `rate_limited` |
+| Push connections with an accepted `sub`, per client address | 256 | 429 `rate_limited` at upgrade; a pending connection whose first `sub` would exceed it receives `sub_err` `rate_limited` and stays pending |
 | Push connections per IPv6 /48 | 1,024 | 429 `rate_limited` |
 | Push connections per hub | `--push-max` (50,000) | 503 `overloaded` |
 | Push connections through the local proxy (loopback peer) | `--push-max-proxied` (400) | 503 `overloaded` |

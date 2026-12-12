@@ -229,12 +229,26 @@ func (b *chanBudget) admitWatch(addr, net48 string, proxied bool) (*chanTicket, 
 // active moves the connection out of the pending budget: a push
 // connection's first accepted sub, a watch connection's watch frame. Later
 // calls do nothing.
-func (t *chanTicket) active() {
+func (t *chanTicket) active() { t.activate() }
+
+// activate is active that keeps a push connection pending, and reports
+// false, when its address already holds PushSubscribedPerAddr subscribed
+// connections: the budget is checked again here because connections that
+// were pending at upgrade may subscribe later (review L-5).
+func (t *chanTicket) activate() bool {
 	b := t.b
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if t.kind == kindPush && t.pending && !t.released && b.pushSubByAddr[t.addr] >= PushSubscribedPerAddr {
+		return false
+	}
+	return t.activateLocked()
+}
+
+func (t *chanTicket) activateLocked() bool {
+	b := t.b
 	if !t.pending || t.released {
-		return
+		return !t.released
 	}
 	t.pending = false
 	switch t.kind {
@@ -245,6 +259,7 @@ func (t *chanTicket) active() {
 	case kindWatch:
 		b.watchPending--
 	}
+	return true
 }
 
 // release gives the place back. Later calls do nothing.

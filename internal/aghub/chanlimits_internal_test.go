@@ -167,3 +167,41 @@ func TestChannelLimitsCheck(t *testing.T) {
 		t.Fatalf("defaults %+v", l)
 	}
 }
+
+// The subscribed budget of an address is checked again when a pending
+// connection subscribes (review L-5): pending connections admitted while
+// the address had room cannot carry it past PushSubscribedPerAddr.
+func TestChanBudgetSubscribedAtActivation(t *testing.T) {
+	b := newChanBudget(ChannelLimits{PushMax: 100_000, PushMaxProxied: 100_000, WatchMax: 10, WatchMaxProxied: 10})
+	const addr = "198.51.100.9"
+	for b.pushSubByAddr[addr] < PushSubscribedPerAddr-6 {
+		tk, ref := b.admitPush(addr, "", false)
+		if ref != nil {
+			t.Fatal(ref)
+		}
+		if !tk.activate() {
+			t.Fatal("activation refused below the budget")
+		}
+	}
+	var pending []*chanTicket
+	for i := 0; i < PushPendingPerAddr; i++ {
+		tk, ref := b.admitPush(addr, "", false)
+		if ref != nil {
+			t.Fatal(ref)
+		}
+		pending = append(pending, tk)
+	}
+	ok := 0
+	for _, tk := range pending {
+		if tk.activate() {
+			ok++
+		}
+	}
+	if ok != 6 || b.pushSubByAddr[addr] != PushSubscribedPerAddr || b.pushPendingByAddr[addr] != PushPendingPerAddr-6 {
+		t.Fatalf("%d activated; subscribed %d, pending %d", ok, b.pushSubByAddr[addr], b.pushPendingByAddr[addr])
+	}
+	pending[len(pending)-1].release()
+	if b.pushPendingByAddr[addr] != PushPendingPerAddr-7 {
+		t.Fatal("a refused activation left the ticket uncounted")
+	}
+}
