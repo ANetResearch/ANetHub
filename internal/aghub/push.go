@@ -502,13 +502,14 @@ func (s *Server) servePush(w http.ResponseWriter, r *http.Request) {
 	c := &pushConn{ch: s.chans, s: s, ticket: ticket, ip: clientAddr(r), nonce: nonce,
 		frames: make(chan wsMessage), subs: map[string]*pushSub{}, wake: make(chan struct{}, 1),
 		inbox: newPushInbox(), subTokens: PushSubsPerMinute}
-	ws, err := websocket.Accept(w, r, acceptOptions(PushSubprotocol, c.touch))
+	hj := &hijackRecorder{ResponseWriter: w}
+	ws, err := websocket.Accept(hj, r, acceptOptions(PushSubprotocol, c.touch))
 	if err != nil {
 		ticket.release()
 		return
 	}
-	s.chans.live.Add(1)
-	defer s.chans.live.Done()
+	s.chans.track(ws, hj.conn)
+	defer s.chans.untrack(ws)
 	c.ws = ws
 	ws.SetReadLimit(pushPendingReadLimit)
 	c.ctx, c.cancel = context.WithCancel(context.Background())

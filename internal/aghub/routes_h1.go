@@ -1,11 +1,15 @@
 package aghub
 
 import (
+	"bufio"
 	"context"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // Hub wire 4, package H1 (connectivity v2, 3.1 and 3.2): the push channel,
@@ -53,9 +57,10 @@ type channels struct {
 	// done is closed when the hub stops serving (Shutdown).
 	ctx    context.Context
 	cancel context.CancelFunc
-	// live counts the push and watch connections being served, so that
-	// Shutdown can wait for them.
-	live sync.WaitGroup
+	// live is the push and watch connections being served, so that
+	// ShutdownChannels can wait for them and end those that do not close.
+	liveMu sync.Mutex
+	live   map[*websocket.Conn]net.Conn
 
 	counters chanCounters
 }
@@ -88,7 +93,8 @@ func defaultChanConfig() chanConfig {
 func newChannels(s *Server) *channels {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &channels{srv: s, budget: newChanBudget(DefaultChannelLimits()), push: newPushRegistry(),
-		polls: newPollWaiters(), cfg: defaultChanConfig(), ctx: ctx, cancel: cancel}
+		polls: newPollWaiters(), cfg: defaultChanConfig(), ctx: ctx, cancel: cancel,
+		live: map[*websocket.Conn]net.Conn{}}
 	// A subscription speaks for its AID only while the key it was signed
 	// with is the AID's current one and the AID is registered here: a new
 	// key event or a deregistration ends it (sub_err unauthorized or
@@ -148,14 +154,78 @@ func (s *Server) ShutdownChannels(ctx context.Context) {
 	c := s.chans
 	c.budget.close()
 	c.cancel()
-	done := make(chan struct{})
-	go func() {
-		c.live.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
+	if c.waitIdle(ctx) {
+		return
+	}
+	// The budget is spent: a peer that does not answer the close frame
+	// would hold its connection for the library's close timeout. End the
+	// rest at once, and give their goroutines a moment to return.
+	c.liveMu.Lock()
+	for ws, conn := range c.live {
+		if conn != nil {
+			// The library's Close waits 5 seconds for the peer's close
+			// frame and cannot be cut short; closing the network
+			// connection under it can.
+			_ = conn.Close()
+		} else {
+			_ = ws.CloseNow()
+		}
+	}
+	c.liveMu.Unlock()
+	grace, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c.waitIdle(grace)
+}
+
+// track and untrack keep the set of connections being served, with the
+// network connection under each.
+func (c *channels) track(ws *websocket.Conn, conn net.Conn) {
+	c.liveMu.Lock()
+	c.live[ws] = conn
+	c.liveMu.Unlock()
+}
+
+// hijackRecorder keeps the network connection websocket.Accept takes over
+// from the HTTP server, so that ShutdownChannels can end a connection whose
+// peer does not answer the close.
+type hijackRecorder struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+// Hijack hands over the connection and keeps it.
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	h.conn = conn
+	return conn, brw, err
+}
+
+// Unwrap is the ResponseWriter under h, for http.ResponseController.
+func (h *hijackRecorder) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+
+func (c *channels) untrack(ws *websocket.Conn) {
+	c.liveMu.Lock()
+	delete(c.live, ws)
+	c.liveMu.Unlock()
+}
+
+// waitIdle waits until no connection is served or ctx is done, and
+// reports whether none is.
+func (c *channels) waitIdle(ctx context.Context) bool {
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for {
+		c.liveMu.Lock()
+		n := len(c.live)
+		c.liveMu.Unlock()
+		if n == 0 {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+		}
 	}
 }
 

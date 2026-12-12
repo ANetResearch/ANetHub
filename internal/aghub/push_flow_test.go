@@ -676,3 +676,33 @@ func TestPushPendingReadLimit(t *testing.T) {
 		t.Fatalf("after a large frame: %v", n)
 	}
 }
+
+// Shutdown has a budget of its own (review L-6): connections whose peers do
+// not answer the close are ended when it is spent, so the HTTP server's
+// shutdown that follows keeps its full time.
+func TestPushShutdownEndsSilentPeers(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	h.noReader = true
+	for i := 0; i < 3; i++ {
+		if _, _, err := h.dialWS(t, aghub.PushPath, aghub.PushSubprotocol, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.noReader = false
+	w := h.dialWatch(t)
+	_ = w
+	deadline := time.Now().Add(2 * time.Second)
+	for h.s.LiveChannelsForTest() < 4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	h.s.ShutdownChannels(ctx)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("shutdown took %s with peers that do not answer the close", d)
+	}
+	if n := h.s.LiveChannelsForTest(); n != 0 {
+		t.Fatalf("%d connections still served after the shutdown", n)
+	}
+}

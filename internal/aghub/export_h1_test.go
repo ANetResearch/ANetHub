@@ -73,3 +73,10 @@ func (s *Store) SetAgentKELForTest(aid string, kel []byte) error {
 	_, err := s.db.Exec(`UPDATE agent SET kel=? WHERE aid=?`, kel, aid)
 	return err
 }
+
+// LiveChannelsForTest is the number of push and watch connections served.
+func (s *Server) LiveChannelsForTest() int {
+	s.chans.liveMu.Lock()
+	defer s.chans.liveMu.Unlock()
+	return len(s.chans.live)
+}

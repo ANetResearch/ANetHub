@@ -393,13 +393,22 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("anet-hub: shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	// The push and watch connections are hijacked, so the HTTP server's
 	// Shutdown does not see them; long polls end with their empty page.
-	srv0.ShutdownChannels(sctx)
+	// The channels have 2 seconds of their own, after which the hub ends
+	// the connections whose peers did not answer the close, and the HTTP
+	// server then has its full 5 seconds to drain requests.
+	cctx, ccancel := context.WithTimeout(context.Background(), channelShutdownBudget)
+	srv0.ShutdownChannels(cctx)
+	ccancel()
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	_ = srv.Shutdown(sctx)
 }
+
+// channelShutdownBudget is how long the push and watch connections are
+// given to close on shutdown before the hub ends them.
+const channelShutdownBudget = 2 * time.Second
 
 // logChannelCounters logs the channel counters every interval until ctx
 // ends.

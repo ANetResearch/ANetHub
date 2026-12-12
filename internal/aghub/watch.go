@@ -79,13 +79,14 @@ func (s *Server) serveWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	c := &watchConn{ch: s.chans, s: s, ticket: ticket, frames: make(chan wsMessage),
 		wake: make(chan struct{}, 1), gone: map[[RIDLen]byte]bool{}}
-	ws, err := websocket.Accept(w, r, acceptOptions(WatchSubprotocol, c.touch))
+	hj := &hijackRecorder{ResponseWriter: w}
+	ws, err := websocket.Accept(hj, r, acceptOptions(WatchSubprotocol, c.touch))
 	if err != nil {
 		ticket.release()
 		return
 	}
-	s.chans.live.Add(1)
-	defer s.chans.live.Done()
+	s.chans.track(ws, hj.conn)
+	defer s.chans.untrack(ws)
 	c.ws = ws
 	ws.SetReadLimit(watchReadLimit)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
