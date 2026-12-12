@@ -48,6 +48,7 @@ var subcommands = map[string]func(c *console, data string, args []string) int{
 	"identity":    runIdentity,    // identity_ops.go
 	"redemptions": runRedemptions, // redemptions.go
 	"restore":     runRestore,     // restore.go
+	"peer":        runPeer,        // peer_ops.go
 }
 
 // runSubcommand runs the subcommand name with args; data is the --data the
@@ -55,7 +56,7 @@ var subcommands = map[string]func(c *console, data string, args []string) int{
 func runSubcommand(c *console, name, data string, args []string) int {
 	f, ok := subcommands[name]
 	if !ok {
-		return c.usage("anet-hub [flags] | anet-hub admit|admissions|admission|grant|quota|supply|due|clear|redemptions|identity|restore …")
+		return c.usage("anet-hub [flags] | anet-hub admit|admissions|admission|grant|quota|supply|due|clear|redemptions|identity|restore|peer …")
 	}
 	return f(c, data, args)
 }

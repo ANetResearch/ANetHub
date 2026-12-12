@@ -131,6 +131,7 @@ func init() {
 				}
 			}()
 		})
+		wireRelayAdmission(ctx, d, fed) // package H3, wire_relay_admission.go
 		if fed.Enabled() || fed.DiscoveryEnabled() || cfg.RosterPeers {
 			// Each peer's key history is read every 10 minutes and its
 			// pin extended, never replaced (KEL H-15).

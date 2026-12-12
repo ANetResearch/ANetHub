@@ -1,0 +1,180 @@
+package main
+
+// The edge listener, the embedded relay, QAD and relay admission
+// (connectivity v2, 4.3; work package H3): the flags of 4.3.1, the token
+// master secret, and starting the edge beside the API listener. The
+// listener itself is internal/edge; admission is internal/aghub
+// (tokens.go, peeradmit.go).
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/ANetResearch/ANetHub/internal/aghub"
+	"github.com/ANetResearch/ANetHub/internal/edge"
+)
+
+// edgeFlags are the flags of 4.3.1 that package H3 adds. --relay-url and
+// the channel budgets are package H1's (hubFlags).
+type edgeFlags struct {
+	listen      *string
+	cert        *string
+	key         *string
+	qadListen   *string
+	clientRate  *int64
+	maxClients  *int
+	inboundRate *int64
+	tokenKey    *string
+}
+
+func defineEdgeFlags(fs *flag.FlagSet) *edgeFlags {
+	return &edgeFlags{
+		listen: fs.String("edge-listen", "",
+			"TLS listener for the relay (/relay, /ping) and the push and watch channels, e.g. "+edge.DefaultListen+
+				"; empty: no edge listener, no relay and no QAD (needs --relay-url)"),
+		cert: fs.String("edge-cert", edge.DefaultCertFile,
+			"the hub's TLS certificate chain for the edge listener and QAD; read again every 12 h and on SIGHUP"),
+		key: fs.String("edge-key", edge.DefaultKeyFile, "the private key of --edge-cert"),
+		qadListen: fs.String("qad-listen", "",
+			"UDP address of the QUIC address discovery service, e.g. "+edge.DefaultQADListen+"; empty: none"),
+		clientRate: fs.Int64("relay-client-rate", edge.DefaultClientRate,
+			"bytes per second the relay reads from one client"),
+		maxClients: fs.Int("relay-max-clients", edge.DefaultMaxClients,
+			"relay clients past which new ones are refused (503)"),
+		inboundRate: fs.Int64("relay-inbound-rate", edge.DefaultInboundRate,
+			"bytes per second the relay forwards to one destination over all its sources; 0 or less: no cap"),
+		tokenKey: fs.String("peer-token-key", "",
+			"relay admission token master secret (32 bytes, mode 0600, made at the first start); empty: "+
+				aghub.PeerTokenKeyFile+" in the data directory"),
+	}
+}
+
+// tokenKeyPath is --peer-token-key, or its default in the data directory.
+func (f *hubFlags) tokenKeyPath() string {
+	if p := *f.edge.tokenKey; p != "" {
+		return p
+	}
+	return filepath.Join(*f.data, aghub.PeerTokenKeyFile)
+}
+
+// startAdmission prepares relay admission before serving: the token master
+// secret, the admission table in memory and the janitor. The watch for bans
+// another process writes starts once the federation module is wired
+// (SyncPeerBans, in main), so that its first pass can report them.
+func startAdmission(ctx context.Context, f *hubFlags, srv *aghub.Server) error {
+	master, err := aghub.LoadPeerTokenMaster(f.tokenKeyPath())
+	if err != nil {
+		return err
+	}
+	srv.SetPeerTokenMaster(master)
+	if err := srv.LoadPeerAdmissions(); err != nil {
+		return err
+	}
+	if _, err := srv.TokenKeys(time.Now()); err != nil {
+		return fmt.Errorf("publishing the token keys: %w", err)
+	}
+	go srv.RunPeerAdmissionJanitor(ctx)
+	return nil
+}
+
+// startEdge starts the edge listener and QAD when --edge-listen is set, and
+// reads the certificate again every 12 hours and on SIGHUP. It returns nil
+// when there is no edge listener.
+func startEdge(ctx context.Context, f *hubFlags, srv *aghub.Server) (*edge.Edge, error) {
+	if *f.edge.listen == "" {
+		if *f.edge.qadListen != "" {
+			return nil, fmt.Errorf("--qad-listen needs --edge-listen")
+		}
+		handleHUP(ctx, nil)
+		return nil, nil
+	}
+	if *f.relayURL == "" {
+		return nil, fmt.Errorf("--edge-listen needs --relay-url, the relay URL the roster states")
+	}
+	certs, err := edge.LoadCerts(*f.edge.cert, *f.edge.key)
+	if err != nil {
+		return nil, err
+	}
+	inbound := *f.edge.inboundRate
+	if inbound <= 0 {
+		inbound = -1
+	}
+	e, err := edge.New(edge.Config{
+		Listen: *f.edge.listen, QADListen: *f.edge.qadListen, Certs: certs, RelayURL: *f.relayURL,
+		ClientRate: *f.edge.clientRate, MaxClients: *f.edge.maxClients, InboundRate: inbound,
+		Admitted: srv.PeerAdmitted, Push: srv.PushHandler(), Watch: srv.WatchHandler(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	srv.SetRelayDisconnect(e.Disconnect)
+	if err := e.Start(); err != nil {
+		return nil, err
+	}
+	go e.RunCertReload(ctx, edge.DefaultCertReload)
+	handleHUP(ctx, certs)
+	log.Printf("anet-hub edge listening on %s (QAD %s)", *f.edge.listen, orNone(*f.edge.qadListen))
+	return e, nil
+}
+
+// handleHUP reads the certificate again on every SIGHUP (the unit's
+// ExecReload, which the certbot deploy hook runs) until ctx ends. Without an
+// edge listener there is nothing to read, and SIGHUP is only acknowledged in
+// the log, so that a reload never stops the hub.
+func handleHUP(ctx context.Context, certs *edge.Certs) {
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(hup)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				switch {
+				case certs == nil:
+					log.Printf("anet-hub: SIGHUP: no edge listener, nothing to reload")
+				case certs.Reload() != nil:
+					log.Printf("anet-hub: SIGHUP: the certificate files could not be read; the certificate in use stays")
+				default:
+					log.Printf("anet-hub: SIGHUP: certificate reloaded (valid until %s)", certs.NotAfter().UTC().Format(time.RFC3339))
+				}
+			}
+		}
+	}()
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "off"
+	}
+	return s
+}
+
+// logEdgeCounters logs the relay, QAD and admission counters every interval
+// until ctx ends: numbers only.
+func logEdgeCounters(ctx context.Context, srv *aghub.Server, e *edge.Edge, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c := srv.AdmissionCounters()
+			if e != nil {
+				for k, v := range e.Counters() {
+					c[k] = v
+				}
+			}
+			log.Printf("anet-hub: relay: %s", channelCountersLine(c))
+		}
+	}
+}

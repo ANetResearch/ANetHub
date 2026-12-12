@@ -194,6 +194,30 @@ var hubText = []textRow{
 		Zh: "{path} 由更新版本的 anet-hub 写入，本版本恢复不了，什么都没有改；请升级 anet-hub 后重试。",
 		En: "{path} was written by a newer anet-hub, which this version cannot restore, so nothing was changed; upgrade anet-hub and try again."},
 
+	// anet-hub peer (connectivity v2, 4.3.2): relay bans and the advisory
+	// reports of other hubs. {value} is an endpoint ID in base64url.
+	{Key: "peer.banned", Class: classI,
+		Zh: "已在本 hub 的中继上封禁端点 {value}，到 {time} 为止；运行中的 hub 会在几秒内自动断开它，并通知转来它的 hub。",
+		En: "Banned the endpoint {value} at this hub's relay until {time}; the running hub ends its session and tells the hubs that passed it on, on its own, within seconds."},
+	{Key: "peer.issuance_banned", Class: classI,
+		Zh: "{aid} 到 {time} 为止在本 hub 领不到中继准入令牌。",
+		En: "{aid} obtains no relay admission tokens at this hub until {time}."},
+	{Key: "peer.report", Class: classI,
+		Zh: "{peer} 报告封禁端点 {value}，到 {time} 为止。",
+		En: "{peer} reports a ban of the endpoint {value} until {time}."},
+	{Key: "peer.reports_none", Class: classI,
+		Zh: "没有其他 hub 的封禁报告。",
+		En: "No other hub has reported a ban."},
+	{Key: "peer.bad_endpoint", Class: classC, Exit: 1, NextKind: nextChangeInput,
+		Zh: "不是合法的端点 ID：{value}；请复制完整的 43 个字符的 base64url 值后重试。",
+		En: "Not a valid endpoint ID: {value}; copy the whole 43-character base64url value and try again."},
+	{Key: "peer.bad_aid", Class: classC, Exit: 1, NextKind: nextChangeInput,
+		Zh: "不是合法的 AID：{value}；请复制完整的 AID 后重试。",
+		En: "Not a valid AID: {value}; copy the whole AID and try again."},
+	{Key: "peer.no_report", Class: classC, Exit: 1, NextKind: nextCommand, Next: "anet-hub peer reports",
+		Zh: "没有有效的报告提到端点 {value}，什么都没有改；请用 anet-hub peer reports 查看报告。",
+		En: "No active report names the endpoint {value}, so nothing was changed; see the reports with anet-hub peer reports."},
+
 	// Every subcommand: the data directory holds no hub.
 	{Key: "data.missing", Class: classC, Exit: 1, NextKind: nextChangeInput,
 		Zh: "{path} 里没有 hub 数据，什么都没有改；请用 --data 指向 anet-hub 运行时用的目录后重试。",
