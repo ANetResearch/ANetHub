@@ -97,7 +97,8 @@ const (
 	// cost a write transaction or a key-history replay, and one subscribed
 	// identity must not keep the store's single writer busy. A frame over
 	// the bucket is answered err rate_limited and not processed; after
-	// PushLimitedClose such frames in a row the connection is closed 4429.
+	// PushLimitedClose such frames, counted until the node lets the bucket
+	// refill to half, the connection is closed 4429.
 	PushFramesPerSecond = 20
 	PushFrameBurst      = 200
 	PushLimitedClose    = 100
@@ -370,7 +371,7 @@ type pushConn struct {
 	subTokens   float64
 	subTokensAt time.Time
 	// frameTokens is the bucket of PushFramesPerSecond; limitedRun counts
-	// the frames refused by it in a row.
+	// the frames refused by it since the bucket was last half full.
 	frameTokens   float64
 	frameTokensAt time.Time
 	limitedRun    int
@@ -680,7 +681,12 @@ func (c *pushConn) onMessage(m wsMessage) error {
 			}
 			return c.send(errFrame{T: "err", Reason: string(wire3.ReasonRateLimited)})
 		}
-		c.limitedRun = 0
+		// A node that keeps sending above the rate keeps the bucket near
+		// empty, and its refusals add up whatever frames pass between
+		// them; one that backed off lets it refill.
+		if c.frameTokens >= PushFrameBurst/2 {
+			c.limitedRun = 0
+		}
 	}
 	switch t {
 	case "sub":

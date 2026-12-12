@@ -616,22 +616,24 @@ func TestPushNoticeEvery(t *testing.T) {
 
 // ack, defer, unsub and notice_req share a token bucket per connection
 // (review M-1): past the burst a frame is answered err rate_limited and
-// not processed, and a node that keeps sending is closed 4429.
+// not processed, and a node that keeps sending above the rate is closed
+// 4429, whatever frames the refill lets through between the refusals.
 func TestPushFrameRateLimit(t *testing.T) {
 	h := newPushHub(t, fastChannels)
 	bob, carol := h.agent(t, "bob"), h.agent(t, "carol")
 	p := h.dialPush(t)
 	p.subscribe(bob, 0)
 	frame := []byte(`{"t":"notice_req","aid":"` + carol.AID() + `"}`)
-	const n = aghub.PushFrameBurst + aghub.PushLimitedClose + 50
-	for i := 0; i < n; i++ {
-		if err := p.ws.Write(context.Background(), websocket.MessageText, frame); err != nil {
-			break
+	go func() {
+		for i := 0; i < 100_000; i++ {
+			if p.ws.Write(context.Background(), websocket.MessageText, frame) != nil {
+				return
+			}
 		}
-	}
+	}()
 	answered, limited := 0, 0
 	for {
-		f, err := p.readWithin(5 * time.Second)
+		f, err := p.readWithin(10 * time.Second)
 		if err != nil {
 			if got := websocket.CloseStatus(err); got != 4429 {
 				t.Fatalf("ended with %v, want close 4429", err)
@@ -647,7 +649,7 @@ func TestPushFrameRateLimit(t *testing.T) {
 			t.Fatalf("frame %v", f)
 		}
 	}
-	if answered < aghub.PushFrameBurst || answered > aghub.PushFrameBurst+30 || limited != aghub.PushLimitedClose-1 {
+	if answered < aghub.PushFrameBurst || limited != aghub.PushLimitedClose-1 {
 		t.Fatalf("%d frames answered and %d refused before the close", answered, limited)
 	}
 }
