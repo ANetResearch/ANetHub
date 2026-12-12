@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"sync"
@@ -302,8 +303,11 @@ func (s *Server) hPeerTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	if !counted {
 		s.admit.counters.issuanceRefused.Add(1)
-		next := time.UnixMilli(int64((cur + 1) * peertoken.WeekMillis))
-		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonTokenQuota, RetryAfter: next.Sub(now)})
+		// retry_after in the body is the seconds to the next week (the
+		// registry); the Retry-After header stays within a day (wire3).
+		wait := time.UnixMilli(int64((cur + 1) * peertoken.WeekMillis)).Sub(now)
+		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonTokenQuota, RetryAfter: wait,
+			Extra: map[string]any{"retry_after": uint64(math.Ceil(wait.Seconds()))}})
 		return
 	}
 	evaluated, proof, err := key.Evaluate(blinded)

@@ -185,7 +185,7 @@ func NewServer(store *Store) *Server {
 	store.OnKELExtended(s.dropSessions)
 	s.chans = newChannels(s)
 	s.initH2()
-	s.admit = newAdmitState(time.Now())
+	s.admit = newAdmitState(store.now())
 	return s
 }
 

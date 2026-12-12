@@ -4,10 +4,12 @@ go 1.26.6
 
 require (
 	github.com/ANetResearch/ANetCore v0.17.1
+	github.com/cloudflare/circl v1.6.5
 	github.com/coder/websocket v1.8.14
 	github.com/fxamacker/cbor/v2 v2.9.2
 	github.com/tmc/go-iroh v0.6.1
 	golang.org/x/term v0.48.0
+	lukechampine.com/blake3 v1.4.1
 	modernc.org/sqlite v1.56.0
 )
 
@@ -28,7 +30,6 @@ require (
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/bwesterb/go-ristretto v1.2.4 // indirect
-	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/ipfs/go-cid v0.6.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/minio/sha256-simd v1.0.1 // indirect
@@ -42,7 +43,6 @@ require (
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	lukechampine.com/blake3 v1.4.1 // indirect
 )
 
 // REMOVE BEFORE RELEASE (work package H3): go-iroh comes from a local,

@@ -112,6 +112,8 @@ type admitState struct {
 	onBan      []func(endpoint []byte, until uint64, sources []string)
 
 	counters admitCounters
+	// maxPerSource is MaxRowsPerSourceHub (a test lowers it).
+	maxPerSource int
 }
 
 // admitCounters are the counters of 4.3.1 and 9.5 that relay admission
@@ -130,6 +132,7 @@ func newAdmitState(now time.Time) *admitState {
 		rows: map[endpointKey]map[string]int64{}, bans: map[endpointKey]int64{},
 		reported: map[string]bool{}, pops: map[[ed25519.SignatureSize]byte]int64{},
 		started: now.UnixMilli(), byAddr: newRateLimiter(AdmitPerMinute/60.0, AdmitBurst),
+		maxPerSource: MaxRowsPerSourceHub,
 	}
 }
 
@@ -867,15 +870,13 @@ func (s *Server) ApplyPeerAdmit(source string, endpoints [][]byte, exps []uint64
 		if err := peertoken.CheckEndpoint(e); err != nil {
 			return 0, false, fmt.Errorf("hub: items[%d]: %w", i, err)
 		}
+		// An exp at or before now is a withdrawal, whatever its hour.
 		exp := int64(0)
-		if exps[i] > 0 {
+		if exps[i] > uint64(nowMS) {
 			if exps[i] > uint64(capExp) {
 				exp = capExp
 			} else {
 				exp = ceilHour(time.UnixMilli(int64(exps[i]))).UnixMilli()
-			}
-			if exp <= nowMS {
-				exp = 0
 			}
 		}
 		items[i] = fedItem{endpointKey(e), exp}
@@ -903,7 +904,7 @@ func (s *Server) ApplyPeerAdmit(source string, endpoints [][]byte, exps []uint64
 		}
 	}
 	a.mu.Unlock()
-	if active > MaxRowsPerSourceHub {
+	if active > a.maxPerSource {
 		return 0, true, nil
 	}
 
@@ -1074,7 +1075,7 @@ func (s *Server) StorePeerBanReports(source string, endpoints [][]byte, untils [
 	now := s.store.now()
 	nowMS := now.UnixMilli()
 	capMS := now.Add(ReportCap).UnixMilli()
-	hour := now.Unix() / 3600
+	hour := now.Truncate(time.Hour).UnixMilli()
 	tx, err := s.store.db.Begin()
 	if err != nil {
 		return 0, err
@@ -1142,7 +1143,7 @@ func (s *Store) BanReports(now time.Time) ([]BanReport, error) {
 		if err := rows.Scan(&r.Endpoint, &r.ReportedBy, &until, &hour); err != nil {
 			return nil, fmt.Errorf("hub: read peer_ban_report: %w", err)
 		}
-		r.Until, r.ReceivedHour = time.UnixMilli(until), time.Unix(hour*3600, 0)
+		r.Until, r.ReceivedHour = time.UnixMilli(until), time.UnixMilli(hour)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1317,7 +1318,7 @@ func (s *Store) purgePeerAdmission(now time.Time) error {
 		{`DELETE FROM peer_admit WHERE exp <= ?`, []any{n}},
 		{`DELETE FROM peer_ban WHERE until <= ?`, []any{n}},
 		{`DELETE FROM peer_token_ban WHERE until <= ?`, []any{n}},
-		{`DELETE FROM peer_ban_report WHERE until <= ? OR received_hour < ?`, []any{n, now.Add(-ReportCap).Unix() / 3600}},
+		{`DELETE FROM peer_ban_report WHERE until <= ? OR received_hour < ?`, []any{n, now.Add(-ReportCap).UnixMilli()}},
 	}
 	for _, st := range stmts {
 		if _, err := s.db.Exec(st.q, st.args...); err != nil {
