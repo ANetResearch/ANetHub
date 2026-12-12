@@ -407,7 +407,7 @@ func (s *Server) pushStandbyKEL(aid string, kel []identity.SignedEvent) (KELPush
 		st.revoked.forget()
 		st.publishGoneRows(gone)
 	}
-	s.StandbyChanged(aid)
+	s.standbyChanged(aid)
 	return res, nil
 }
 
@@ -451,7 +451,7 @@ func (s *Server) PurgeExpiredStandby(now time.Time) (int, error) {
 			}
 		}
 		n++
-		s.StandbyChanged(aid)
+		s.standbyChanged(aid)
 	}
 	return n, nil
 }
@@ -472,6 +472,21 @@ func (s *Server) RunStandbyJanitor(done <-chan struct{}, every time.Duration) {
 		}
 	}
 }
+
+// standbyChanged tells the push channel that the standby row of aid was
+// written with a new key history or deleted (Server.StandbyChanged, H1's
+// seam): a subscription of aid verified against the old row ends with
+// sub_err unauthorized, or unknown_aid when the row is gone (rev 5).
+func (s *Server) standbyChanged(aid string) {
+	if testHookStandbyChanged != nil {
+		testHookStandbyChanged(aid)
+	}
+	s.StandbyChanged(aid)
+}
+
+// testHookStandbyChanged, when a test sets it, sees every call of
+// standbyChanged.
+var testHookStandbyChanged func(aid string)
 
 // ---- the routes ----
 
@@ -674,7 +689,7 @@ func (s *Server) hStandby(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kelChanged {
-		s.StandbyChanged(a.AID)
+		s.standbyChanged(a.AID)
 	}
 	writeJSON(w, http.StatusOK, StandbyResponse{Status: "standby", Witness: witness, Exp: row.ExpMillis()})
 }
@@ -727,7 +742,7 @@ func (s *Server) hStandbyLeave(w http.ResponseWriter, r *http.Request) {
 		wire3.Internal(w, err)
 		return
 	}
-	s.StandbyChanged(a.AID)
+	s.standbyChanged(a.AID)
 	writeJSON(w, http.StatusOK, StandbyLeaveResponse{Status: "left", Pending: pending})
 }
 
