@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/ANetResearch/ANetCore/identity"
@@ -229,9 +228,12 @@ type IdentityResponse struct {
 	// KEL is the hub's key history, CoreDet CBOR in base64url without
 	// padding, like every binary value of hub wire 3 (core CORE-E5).
 	KEL string `json:"kel"`
-	// Wire is the hub wire contract this hub speaks (core CORE-V1): a
-	// daemon or a peer can tell before its first signed request whether
-	// it can talk to this hub at all.
+	// Wire is the hub wire contract this hub speaks to the caller (core
+	// CORE-V1; connectivity v2, 7.4): 4 to a caller that declares wire 4,
+	// 3 to every other caller, so that a wire-3 light node (the ANet Card
+	// checks that it reads 3) reads what a wire-3 hub answered. A daemon
+	// or a peer can tell before its first signed request whether it can
+	// talk to this hub at all.
 	Wire int `json:"wire"`
 	// DirMaxBits is the widest prefix, in bits, this hub answers a
 	// directory bucket for (sealed-sender SSR-W18). A daemon caps what it
@@ -251,12 +253,12 @@ func (i *Identity) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Normally stamped by wire3.Contract around the whole hub; stated
 		// here too so the answer is right wherever it is mounted.
-		w.Header().Set(wire3.Header, strconv.Itoa(wire3.Version))
+		wire3.StampAnswer(w, r)
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			wire3.Refuse(w, wire3.ReasonNotFound)
 			return
 		}
-		out := IdentityResponse{AID: i.AID, KEL: wire3.EncodeB64URL(i.KEL), Wire: wire3.Version}
+		out := IdentityResponse{AID: i.AID, KEL: wire3.EncodeB64URL(i.KEL), Wire: wire3.AnswerWire(r)}
 		if i.DirMaxBits != nil {
 			out.DirMaxBits = i.DirMaxBits()
 		}

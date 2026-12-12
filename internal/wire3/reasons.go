@@ -70,6 +70,33 @@ const (
 	ReasonKELTSOutOfWindow  Reason = "kel_ts_out_of_window"
 	ReasonKeysRollback      Reason = "keys_rollback"
 
+	// push and watch channels (hub wire 4; connectivity v2, 3.1.10)
+	ReasonBadFrame      Reason = "bad_frame"
+	ReasonBadAuthority  Reason = "bad_authority"
+	ReasonSubLimit      Reason = "sub_limit"
+	ReasonNotSubscribed Reason = "not_subscribed"
+	ReasonOverloaded    Reason = "overloaded"
+	ReasonShutdown      Reason = "shutdown"
+	ReasonNotWitness    Reason = "not_witness"
+
+	// standby mailboxes, admission tokens and the roster (hub 0.4.0;
+	// connectivity v2, 3.3.6 and 4.3). The table holds them because the
+	// registry lists them; the routes that send them come with their work
+	// packages.
+	ReasonStandbyFull             Reason = "standby_full"
+	ReasonStandbyIsWitness        Reason = "standby_is_witness"
+	ReasonStandbyWitnessNotMember Reason = "standby_witness_not_member"
+	ReasonStandbyNoticeInvalid    Reason = "standby_notice_invalid"
+	ReasonStandbyNoticeStale      Reason = "standby_notice_stale"
+	ReasonNotRosterHub            Reason = "not_roster_hub"
+	ReasonEndpointBanned          Reason = "endpoint_banned"
+	ReasonIssuanceBanned          Reason = "issuance_banned"
+	ReasonTokenKID                Reason = "token_kid"
+	ReasonTokenInvalid            Reason = "token_invalid"
+	ReasonTokenQuota              Reason = "token_quota"
+	ReasonTokenSpent              Reason = "token_spent"
+	ReasonPopInvalid              Reason = "pop_invalid"
+
 	// payment and reviews
 	ReasonProofUnavailable        Reason = "proof_unavailable"
 	ReasonGatewayRemoved          Reason = "gateway_removed"
@@ -102,7 +129,7 @@ var reasons = map[Reason]reasonInfo{
 	ReasonWireTooOld: {http.StatusUpgradeRequired, []string{"required_wire", "required_anet"},
 		"This hub speaks hub wire 3 and needs anet 0.3.0 or later; update anet (anet update) and send again."},
 	ReasonWireTooNew: {http.StatusBadRequest, nil,
-		"This hub speaks hub wire 3, older than the caller's; ask the hub's operator to upgrade the hub, or use another hub."},
+		"This hub speaks hub wires 3 and 4, older than the caller's; ask the hub's operator to upgrade the hub, or use another hub."},
 	ReasonBadRequest: {http.StatusBadRequest, nil,
 		"This request is not in a form this hub accepts; fix the client (or update anet) and send again."},
 	ReasonNotFound: {http.StatusNotFound, nil,
@@ -195,6 +222,51 @@ var reasons = map[Reason]reasonInfo{
 		"A new key event's time is too far from this hub's clock; correct the system clock and sign the event again."},
 	ReasonKeysRollback: {http.StatusConflict, []string{"stored_seq"},
 		"The key set is not newer than the one this hub holds (stored_seq); publish one with a higher sequence number."},
+
+	// push and watch channels: the reason of a frame (sub_err, err, bye);
+	// overloaded is also the 503 of an upgrade the hub has no room for.
+	ReasonBadFrame: {http.StatusBadRequest, nil,
+		"The frame is not one this channel takes (an unknown or missing member, a wrong type, a duplicate member); the connection is closed."},
+	ReasonBadAuthority: {http.StatusForbidden, nil,
+		"The subscription is signed for an authority that is not this hub's; sign it for the host and port you dialled, at the hub you dialled."},
+	ReasonSubLimit: {http.StatusTooManyRequests, nil,
+		"This connection carries the most subscriptions it may; open another connection for the remaining identities."},
+	ReasonNotSubscribed: {http.StatusBadRequest, nil,
+		"This connection does not carry the named identity; subscribe it first."},
+	ReasonOverloaded: {http.StatusServiceUnavailable, nil,
+		"This hub has no room for another connection now; connect again after the seconds in Retry-After, or use long poll meanwhile."},
+	ReasonShutdown: {http.StatusServiceUnavailable, nil,
+		"This hub is stopping; connect again after the seconds in Retry-After."},
+	ReasonNotWitness: {http.StatusForbidden, nil,
+		"This hub is not the identity's witness and signs no notice for it; take the notice from the home hub."},
+
+	// standby mailboxes, admission tokens and the roster
+	ReasonStandbyFull: {http.StatusInsufficientStorage, nil,
+		"This hub holds the most standby mailboxes it may; open the standby mailbox at another roster hub."},
+	ReasonStandbyIsWitness: {http.StatusConflict, nil,
+		"This hub is the identity's witness; register here instead of opening a standby mailbox."},
+	ReasonStandbyWitnessNotMember: {http.StatusForbidden, nil,
+		"The identity's witness is not a mailbox hub of the current roster; a standby mailbox is opened only for identities of roster hubs."},
+	ReasonStandbyNoticeInvalid: {http.StatusForbidden, nil,
+		"The witness notice does not verify, is not about the tip of the key history sent, or is more than 6 hours old; fetch a fresh notice from the home hub and send again."},
+	ReasonStandbyNoticeStale: {http.StatusForbidden, nil,
+		"The last witness notice of this standby mailbox is more than 7 days old; post the standby mailbox again with a fresh notice from the home hub."},
+	ReasonNotRosterHub: {http.StatusForbidden, nil,
+		"The caller is not a hub of the current roster; only roster hubs may make this request."},
+	ReasonEndpointBanned: {http.StatusForbidden, nil,
+		"This endpoint is banned at this hub; use the relay of another hub, or ask this hub's operator."},
+	ReasonIssuanceBanned: {http.StatusForbidden, nil,
+		"This identity obtains no admission tokens at this hub; retrying will not help."},
+	ReasonTokenKID: {http.StatusBadRequest, nil,
+		"The token key is not one this hub takes now; fetch the hub record again and use the key it lists for the current week."},
+	ReasonTokenInvalid: {http.StatusForbidden, nil,
+		"The admission token does not verify; request a new token and redeem that one."},
+	ReasonTokenQuota: {http.StatusTooManyRequests, nil,
+		"This identity has received the most admission tokens it may this week at this hub; request again after the seconds in retry_after."},
+	ReasonTokenSpent: {http.StatusConflict, nil,
+		"This admission token was redeemed before; request a new token."},
+	ReasonPopInvalid: {http.StatusForbidden, nil,
+		"The proof of possession of the endpoint key does not verify; sign it again with the endpoint's current key."},
 
 	// payment and reviews (HPP §5.5)
 	ReasonProofUnavailable: {http.StatusNotFound, nil,

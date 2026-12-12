@@ -4,6 +4,7 @@ go 1.26.6
 
 require (
 	github.com/ANetResearch/ANetCore v0.16.1
+	github.com/coder/websocket v1.8.14
 	github.com/fxamacker/cbor/v2 v2.9.2
 	golang.org/x/term v0.45.0
 	modernc.org/sqlite v1.56.0
@@ -37,3 +38,8 @@ require (
 	golang.org/x/text v0.41.0 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
+
+// TEMPORARY (work package H1): ANetCore v0.17.0 is not tagged yet; build
+// against the C1 branch (wp/v4-core, commit 0334c75) in a local worktree.
+// Remove this replace and require v0.17.0 before the release.
+replace github.com/ANetResearch/ANetCore => ../ANetCore-H1

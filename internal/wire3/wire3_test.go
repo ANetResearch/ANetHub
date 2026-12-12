@@ -43,7 +43,8 @@ func TestDeclaredWire(t *testing.T) {
 	for v, want := range map[string]declared{
 		"3": declaredCurrent, "03": declaredCurrent, "0003": declaredCurrent,
 		"2": declaredOlder, "0": declaredOlder, "000": declaredOlder, "1": declaredOlder,
-		"4": declaredNewer, "99": declaredNewer, "1000000000": declaredNewer,
+		"4": declared4, "04": declared4,
+		"5": declaredNewer, "99": declaredNewer, "1000000000": declaredNewer,
 		"99999999999999999999999": declaredNewer,
 		"":                        declaredOlder, "two": declaredOlder, "-1": declaredOlder, "+3": declaredOlder,
 		"3.0": declaredOlder, " 3": declaredOlder, "3 ": declaredOlder, "3,3": declaredOlder,
@@ -87,29 +88,45 @@ func TestGated(t *testing.T) {
 	}
 }
 
-// CORE-V1, route by route.
+// CORE-V1 and connectivity v2 7.4, route by route. answer is the wire the
+// response states: 4 to a caller of wire 4 or newer, 3 to every other.
 func TestContractNegotiation(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, path string
 		wire               []string
 		status             int
 		reason             string
+		answer             string
 	}{
-		{"current POST", "POST", "/register", []string{"3"}, 200, ""},
-		{"current GET relay", "GET", "/relay/x", []string{"3"}, 200, ""},
-		{"missing POST", "POST", "/register", nil, 426, "wire_too_old"},
-		{"older POST", "POST", "/register", []string{"2"}, 426, "wire_too_old"},
-		{"garbage POST", "POST", "/register", []string{"three"}, 426, "wire_too_old"},
-		{"missing relay GET", "GET", "/relay/poll", nil, 426, "wire_too_old"},
-		{"older fed GET", "GET", "/fed/v3/cards", []string{"2"}, 426, "wire_too_old"},
-		{"missing read GET", "GET", "/agents", nil, 200, ""},
-		{"older read GET", "GET", "/stats", []string{"2"}, 200, ""},
-		{"garbage read GET", "GET", "/stats", []string{"x"}, 200, ""},
-		{"missing HEAD", "HEAD", "/stats", nil, 200, ""},
-		{"newer POST", "POST", "/register", []string{"4"}, 400, "wire_too_new"},
-		{"newer read GET", "GET", "/agents", []string{"99"}, 400, "wire_too_new"},
-		{"twice", "GET", "/agents", []string{"3", "3"}, 400, "bad_request"},
-		{"twice, different", "POST", "/register", []string{"3", "2"}, 400, "bad_request"},
+		{"current POST", "POST", "/register", []string{"3"}, 200, "", "3"},
+		{"current GET relay", "GET", "/relay/x", []string{"3"}, 200, "", "3"},
+		{"wire 4 POST", "POST", "/register", []string{"4"}, 200, "", "4"},
+		{"wire 4 GET relay", "GET", "/relay/x", []string{"4"}, 200, "", "4"},
+		{"wire 4 read GET", "GET", "/agents", []string{"4"}, 200, "", "4"},
+		{"missing POST", "POST", "/register", nil, 426, "wire_too_old", "3"},
+		{"older POST", "POST", "/register", []string{"2"}, 426, "wire_too_old", "3"},
+		{"garbage POST", "POST", "/register", []string{"three"}, 426, "wire_too_old", "3"},
+		{"missing relay GET", "GET", "/relay/poll", nil, 426, "wire_too_old", "3"},
+		{"older fed GET", "GET", "/fed/v3/cards", []string{"2"}, 426, "wire_too_old", "3"},
+		{"missing read GET", "GET", "/agents", nil, 200, "", "3"},
+		{"older read GET", "GET", "/stats", []string{"2"}, 200, "", "3"},
+		{"garbage read GET", "GET", "/stats", []string{"x"}, 200, "", "3"},
+		{"missing HEAD", "HEAD", "/stats", nil, 200, "", "3"},
+		{"newer POST", "POST", "/register", []string{"5"}, 400, "wire_too_new", "4"},
+		{"newer read GET", "GET", "/agents", []string{"99"}, 400, "wire_too_new", "4"},
+		{"twice", "GET", "/agents", []string{"3", "3"}, 400, "bad_request", "3"},
+		{"twice, different", "POST", "/register", []string{"3", "2"}, 400, "bad_request", "3"},
+		{"twice, wire 4", "GET", "/agents", []string{"4", "4"}, 400, "bad_request", "3"},
+		{"v4 push, wire 4", "GET", "/v4/push", []string{"4"}, 200, "", "4"},
+		{"v4 push, wire 3", "GET", "/v4/push", []string{"3"}, 426, "wire_too_old", "3"},
+		{"v4 read, missing", "GET", "/v4/hubs", nil, 426, "wire_too_old", "3"},
+		{"v4 read, older", "GET", "/v4/hubs", []string{"2"}, 426, "wire_too_old", "3"},
+		{"v4 POST, wire 3", "POST", "/v4/mailbox/standby", []string{"3"}, 426, "wire_too_old", "3"},
+		{"v4 newer", "GET", "/v4/watch", []string{"5"}, 400, "wire_too_new", "4"},
+		{"fed v4, wire 3", "GET", "/fed/v4/roster", []string{"3"}, 426, "wire_too_old", "3"},
+		{"fed v4, wire 4", "GET", "/fed/v4/roster", []string{"4"}, 200, "", "4"},
+		{"fed v3, wire 4", "POST", "/fed/v3/forward", []string{"4"}, 200, "", "4"},
+		{"v4x is not the plane", "GET", "/v4x", nil, 200, "", "3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			next := &ok{}
@@ -117,8 +134,8 @@ func TestContractNegotiation(t *testing.T) {
 			if rec.Code != tc.status {
 				t.Fatalf("status %d, want %d (%s)", rec.Code, tc.status, rec.Body)
 			}
-			if got := rec.Header().Values(Header); len(got) != 1 || got[0] != "3" {
-				t.Errorf("%s on the response: %q", Header, got)
+			if got := rec.Header().Values(Header); len(got) != 1 || got[0] != tc.answer {
+				t.Errorf("%s on the response: %q, want %s", Header, got, tc.answer)
 			}
 			if tc.reason == "" {
 				if !next.ran {
@@ -136,6 +153,49 @@ func TestContractNegotiation(t *testing.T) {
 	}
 }
 
+// A wire-4 route names wire 4 and anet 0.4.0 in its 426; a wire-3 route
+// keeps the wire-3 body, byte for byte (7.4).
+func TestContractWireTooOldNamesTheRouteWire(t *testing.T) {
+	rec := serve(Contract(&ok{}), "GET", "/v4/push", map[string][]string{Header: {"3"}})
+	var b struct {
+		Reason       string `json:"reason"`
+		RequiredWire int    `json:"required_wire"`
+		RequiredAnet string `json:"required_anet"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 426 || b.Reason != "wire_too_old" || b.RequiredWire != 4 || b.RequiredAnet != "0.4.0" {
+		t.Fatalf("%d %+v", rec.Code, b)
+	}
+	rec = serve(Contract(&ok{}), "POST", "/register", nil)
+	const want = `{"reason":"wire_too_old","error":"This hub speaks hub wire 3 and needs anet 0.3.0 or later; update anet (anet update) and send again.","required_anet":"0.3.0","required_wire":3}` + "\n"
+	if rec.Body.String() != want {
+		t.Fatalf("the wire-3 426 changed:\n%s\nwant\n%s", rec.Body, want)
+	}
+}
+
+func TestDeclaredAndAnswerWire(t *testing.T) {
+	for _, tc := range []struct {
+		wire             []string
+		declared, answer int
+	}{
+		{nil, 0, 3}, {[]string{"2"}, 0, 3}, {[]string{"3"}, 3, 3}, {[]string{"4"}, 4, 4},
+		{[]string{"5"}, 0, 4}, {[]string{"3", "4"}, 0, 3}, {[]string{"x"}, 0, 3},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, v := range tc.wire {
+			req.Header.Add(Header, v)
+		}
+		if got := Declared(req); got != tc.declared {
+			t.Errorf("%q: Declared %d, want %d", tc.wire, got, tc.declared)
+		}
+		if got := AnswerWire(req); got != tc.answer {
+			t.Errorf("%q: AnswerWire %d, want %d", tc.wire, got, tc.answer)
+		}
+	}
+}
+
 // A CORS preflight carries no custom header and no body: it is passed on,
 // and still answered with the wire header. One that declares a newer wire
 // is refused like any request (wire_too_new on every route).
@@ -146,7 +206,7 @@ func TestContractPassesPreflight(t *testing.T) {
 		t.Fatalf("%d %v %q", rec.Code, next.ran, rec.Header().Get(Header))
 	}
 	next = &ok{}
-	rec = serve(Contract(next), http.MethodOptions, "/relay/send", map[string][]string{Header: {"4"}})
+	rec = serve(Contract(next), http.MethodOptions, "/relay/send", map[string][]string{Header: {"5"}})
 	if next.ran || rec.Code != 400 || reasonOf(t, rec) != "wire_too_new" {
 		t.Fatalf("a newer preflight: %d %v %s", rec.Code, next.ran, rec.Body)
 	}
