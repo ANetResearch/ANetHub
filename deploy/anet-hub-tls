@@ -1,0 +1,54 @@
+#!/bin/sh
+# anet-hub-tls: the certbot deploy hook of the hub's edge listener (connectivity v2, 9.3 item 2).
+#
+# Install (root): /etc/letsencrypt/renewal-hooks/deploy/anet-hub-tls, mode 0755, and run it once by
+# hand at install. certbot runs it after every renewal of any certificate on the host; it acts only
+# for the hub's own lineage.
+#
+# It copies live/<host>/fullchain.pem and privkey.pem to /etc/anet-hub/tls/ (owner root, group
+# anet-hub, mode 0640; the directory 0750), each through a temporary file renamed into place so that
+# the hub never reads half a file, and then runs `systemctl reload anet-hub`, which sends SIGHUP to the
+# unit's main process only (ExecReload of deploy/anet-hub.service). The hub reads both files again
+# and keeps the certificate in use if they do not form a valid pair; it also reads them every 12 hours.
+#
+# Environment (defaults are the production host's):
+#   ANET_HUB_TLS_HOST   the certificate name (default hub.agentnetwork.org.cn)
+#   ANET_HUB_TLS_LIVE   the lineage directory (default /etc/letsencrypt/live/$ANET_HUB_TLS_HOST)
+#   ANET_HUB_TLS_DIR    where the hub reads them (default /etc/anet-hub/tls)
+#   ANET_HUB_TLS_OWNER, ANET_HUB_TLS_GROUP   owner and group of the copies (default root, anet-hub)
+#   RENEWED_LINEAGE     set by certbot to the renewed lineage
+#
+# Tested by deploy/scripts_test.go.
+set -eu
+
+HOST=${ANET_HUB_TLS_HOST:-hub.agentnetwork.org.cn}
+LIVE=${ANET_HUB_TLS_LIVE:-/etc/letsencrypt/live/$HOST}
+DEST=${ANET_HUB_TLS_DIR:-/etc/anet-hub/tls}
+OWNER=${ANET_HUB_TLS_OWNER:-root}
+GROUP=${ANET_HUB_TLS_GROUP:-anet-hub}
+
+# Another certificate of the host was renewed: nothing to do.
+if [ -n "${RENEWED_LINEAGE:-}" ] && [ "${RENEWED_LINEAGE%/}" != "${LIVE%/}" ]; then
+    exit 0
+fi
+
+for f in fullchain.pem privkey.pem; do
+    if [ ! -s "$LIVE/$f" ]; then
+        echo "anet-hub-tls: $LIVE/$f is missing or empty; nothing was copied" >&2
+        exit 1
+    fi
+done
+
+install -d -o "$OWNER" -g "$GROUP" -m 0750 "$DEST"
+for f in fullchain.pem privkey.pem; do
+    install -o "$OWNER" -g "$GROUP" -m 0640 "$LIVE/$f" "$DEST/.$f.tmp"
+    mv -f "$DEST/.$f.tmp" "$DEST/$f"
+done
+
+# Reload only a running hub; a stopped one reads the files when it starts.
+if systemctl is-active --quiet anet-hub; then
+    systemctl reload anet-hub
+    echo "anet-hub-tls: copied the certificate of $HOST and reloaded anet-hub"
+else
+    echo "anet-hub-tls: copied the certificate of $HOST; anet-hub is not running"
+fi
