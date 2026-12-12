@@ -108,6 +108,10 @@ const (
 	PushFramesMax       = 200
 	PushFrameBurst      = 200
 	PushLimitedClose    = 100
+	// PushItemsPerToken: an ack or defer frame costs one token of the
+	// bucket per started PushItemsPerToken items (review F-3), so the
+	// point reads of a frame of 1,000 ids are paid for like ten frames.
+	PushItemsPerToken = 100
 	// PushNoticeReqEvery is the most often notice_req is answered for one
 	// subscription; the hub sends a new notice on its own anyway.
 	PushNoticeReqEvery = time.Minute
@@ -680,12 +684,7 @@ func (c *pushConn) onMessage(m wsMessage) error {
 	switch t {
 	case "ack", "defer", "unsub", "notice_req":
 		if !c.takeFrameToken(time.Now()) {
-			c.limitedRun++
-			if c.limitedRun >= PushLimitedClose {
-				c.close(closeLimited)
-				return errConnDone
-			}
-			return c.send(errFrame{T: "err", Reason: string(wire3.ReasonRateLimited)})
+			return c.refuseLimited(nil, "")
 		}
 		// A node that keeps sending above the rate keeps the bucket near
 		// empty, and its refusals add up whatever frames pass between
@@ -745,6 +744,33 @@ func (c *pushConn) onMessage(m wsMessage) error {
 		return c.sendNotice(sub, true)
 	}
 	return c.badFrame()
+}
+
+// refuseLimited answers a frame over the bucket with err rate_limited
+// (with the frame's ref and aid when they are known), or closes the
+// connection 4429 when the node keeps sending above the rate.
+func (c *pushConn) refuseLimited(ref *uint64, aid string) error {
+	c.limitedRun++
+	if c.limitedRun >= PushLimitedClose {
+		c.close(closeLimited)
+		return errConnDone
+	}
+	return c.send(errFrame{T: "err", Reason: string(wire3.ReasonRateLimited), Ref: ref, AID: aid})
+}
+
+// chargeItems takes the tokens an ack or defer frame of n items costs
+// beyond the one its frame took (one per started PushItemsPerToken items),
+// and reports false, taking none, when the bucket does not hold them.
+func (c *pushConn) chargeItems(n int) bool {
+	extra := float64((n - 1) / PushItemsPerToken)
+	if extra <= 0 {
+		return true
+	}
+	if c.frameTokens < extra {
+		return false
+	}
+	c.frameTokens -= extra
+	return true
 }
 
 // pushFrameRate is the refill rate of the frame bucket of a connection
@@ -1149,6 +1175,9 @@ func (c *pushConn) settle(sub *pushSub, ids []int64) error {
 // (DLV-W-14: an invalid item refuses the whole frame, nothing deleted).
 func (c *pushConn) onAck(f *ackFrame) error {
 	aid, ref := *f.AID, *f.Ref
+	if !c.chargeItems(len(f.Items)) {
+		return c.refuseLimited(&ref, aid)
+	}
 	// A revocation handed to the loop before this frame is taken first,
 	// and the key history is read again: an ack never deletes rows under
 	// a subscription a key event or a deregistration has ended (review
@@ -1197,6 +1226,9 @@ func (c *pushConn) onAck(f *ackFrame) error {
 // onDefer takes rows the node refused for now out of the window; they stay
 // in the mailbox and are offered again on redo.
 func (c *pushConn) onDefer(f *deferFrame) error {
+	if !c.chargeItems(len(f.IDs)) {
+		return c.refuseLimited(nil, *f.AID)
+	}
 	sub := c.subs[*f.AID]
 	if sub == nil {
 		return c.send(errFrame{T: "err", Reason: string(wire3.ReasonNotSubscribed), AID: *f.AID})

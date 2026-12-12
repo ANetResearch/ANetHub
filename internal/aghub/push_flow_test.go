@@ -740,3 +740,40 @@ func TestPushShutdownEndsSilentPeers(t *testing.T) {
 		t.Fatalf("%d connections still served after the shutdown", n)
 	}
 }
+
+// Acks of 1,000 absent ids are paid by item count (review F-3): the burst
+// of 200 tokens pays for about 20 such frames; the rest are answered err
+// rate_limited and not processed (with the frame's ref and aid when the
+// frame was decoded, that is when its first token was there).
+func TestPushAckChargedByItems(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	bob := h.agent(t, "bob")
+	p := h.dialPush(t)
+	p.subscribe(bob, 0)
+	items := make([]map[string]any, 1000)
+	for i := range items {
+		items[i] = map[string]any{"id": 9_000_000 + i}
+	}
+	const frames = 40
+	for i := 1; i <= frames; i++ {
+		p.send(map[string]any{"t": "ack", "ref": i, "aid": bob.AID(), "items": items})
+	}
+	acked, limited, withRef := 0, 0, 0
+	for acked+limited < frames {
+		f := p.read()
+		switch {
+		case f.str("t") == "acked":
+			acked++
+		case f.str("t") == "err" && f.str("reason") == "rate_limited":
+			if f.num("ref") != 0 && f.str("aid") == bob.AID() {
+				withRef++
+			}
+			limited++
+		default:
+			t.Fatalf("frame %v", f)
+		}
+	}
+	if acked > 30 || limited < 10 || withRef == 0 {
+		t.Fatalf("%d frames of 1,000 ids processed and %d refused (%d with ref and aid)", acked, limited, withRef)
+	}
+}

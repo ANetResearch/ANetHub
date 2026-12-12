@@ -54,3 +54,20 @@ func TestPushFrameRateScalesWithSubs(t *testing.T) {
 		t.Fatalf("%d frames in the second after an empty bucket with 8 subscriptions, want 60", taken)
 	}
 }
+
+// An ack or defer frame costs one token per started 100 items (review
+// F-3); a frame the bucket cannot pay for takes nothing.
+func TestPushChargeItems(t *testing.T) {
+	c := &pushConn{frameTokens: 12}
+	for _, tc := range []struct {
+		n    int
+		ok   bool
+		left float64
+	}{
+		{1, true, 12}, {100, true, 12}, {101, true, 11}, {1000, true, 2}, {1000, false, 2}, {300, true, 0},
+	} {
+		if ok := c.chargeItems(tc.n); ok != tc.ok || c.frameTokens != tc.left {
+			t.Fatalf("%d items: %v with %v tokens left, want %v with %v", tc.n, ok, c.frameTokens, tc.ok, tc.left)
+		}
+	}
+}
