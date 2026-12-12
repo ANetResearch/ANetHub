@@ -13,8 +13,9 @@ package fedkeys
 
 import (
 	"crypto/ed25519"
-	"encoding/base64"
 	"fmt"
+
+	"github.com/ANetResearch/ANetHub/internal/wire3"
 )
 
 // Epoch is the key epoch of this binary. A hub whose persisted key state
@@ -28,11 +29,11 @@ const Epoch uint64 = 0
 // hub built from this list accepts no roster until then.
 var compiled = []string{}
 
-// Keys returns the compiled federation public keys: the production keys,
-// and in a build with the tag netbench the bench's test key as well.
+// Keys returns the compiled federation public keys. No build compiles a
+// test key: tests hand their own keys to federation.Service.EnableRoster.
 func Keys() []ed25519.PublicKey {
-	out := make([]ed25519.PublicKey, 0, len(compiled)+len(extra))
-	for _, s := range append(append([]string{}, compiled...), extra...) {
+	out := make([]ed25519.PublicKey, 0, len(compiled))
+	for _, s := range compiled {
 		k, err := decode(s)
 		if err != nil {
 			panic(fmt.Sprintf("fedkeys: compiled key %q: %v", s, err))
@@ -43,7 +44,7 @@ func Keys() []ed25519.PublicKey {
 }
 
 func decode(s string) (ed25519.PublicKey, error) {
-	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	b, err := wire3.DecodeB64URL("key", s)
 	if err != nil {
 		return nil, err
 	}

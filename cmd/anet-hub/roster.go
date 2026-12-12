@@ -41,6 +41,7 @@ import (
 	"github.com/ANetResearch/ANetCore/fedroster"
 
 	"github.com/ANetResearch/ANetHub/internal/federation"
+	"github.com/ANetResearch/ANetHub/internal/wire3"
 	"github.com/ANetResearch/ANetHub/internal/fedkeys"
 	"github.com/ANetResearch/ANetHub/internal/hubid"
 )
@@ -73,7 +74,7 @@ func runRoster(c *console, data string, args []string) int {
 
 // fedKeyBackupFormat names the passphrase-encrypted copy of a federation
 // key (keygen --backup).
-const fedKeyBackupFormat = "anet-federation-key-backup/1"
+const fedKeyBackupFormat = "hub-federation-key-backup/1"
 
 // The scrypt parameters of the backup (3.4.2 owner tooling): N = 2^20,
 // r = 8, p = 1. A test lowers backupScryptN.
@@ -248,9 +249,9 @@ func openFedKeyBackup(raw, passphrase []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &b); err != nil || b.Format != fedKeyBackupFormat || b.KDF != "scrypt" {
 		return nil, errNotABackup
 	}
-	salt, err1 := base64.RawURLEncoding.DecodeString(b.Salt)
-	nonce, err2 := base64.RawURLEncoding.DecodeString(b.Nonce)
-	sealed, err3 := base64.RawURLEncoding.DecodeString(b.Sealed)
+	salt, err1 := wire3.DecodeB64URL("salt", b.Salt)
+	nonce, err2 := wire3.DecodeB64URL("nonce", b.Nonce)
+	sealed, err3 := wire3.DecodeB64URL("sealed", b.Sealed)
 	if err1 != nil || err2 != nil || err3 != nil || len(nonce) != chacha20poly1305.NonceSizeX {
 		return nil, errNotABackup
 	}
@@ -464,7 +465,7 @@ func runRosterVerify(c *console, args []string) int {
 	if err != nil || len(pos) != 2 || *pubText == "" {
 		return c.usage(use)
 	}
-	pub, err := base64.RawURLEncoding.Strict().DecodeString(*pubText)
+	pub, err := wire3.DecodeB64URL("pub", *pubText)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		return c.say("roster.bad_pub", map[string]string{"value": *pubText})
 	}
