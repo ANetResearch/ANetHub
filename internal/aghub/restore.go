@@ -241,20 +241,20 @@ func (s *Store) releaseOnCurrentKey(aid string) {
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		log.Printf("hub: releasing %s from the restore quarantine: %v", aid, err)
+		log.Printf("hub: releasing an agent from the restore quarantine: %v", redactAIDs(err))
 		return
 	}
 	defer tx.Rollback()
 	if err := releaseTx(tx, aid, releasedCurrentKey, now); err != nil {
-		log.Printf("hub: releasing %s from the restore quarantine: %v", aid, err)
+		log.Printf("hub: releasing an agent from the restore quarantine: %v", redactAIDs(err))
 		return
 	}
 	if err := s.refreshDirTx(tx, aid); err != nil {
-		log.Printf("hub: releasing %s from the restore quarantine: %v", aid, err)
+		log.Printf("hub: releasing an agent from the restore quarantine: %v", redactAIDs(err))
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		log.Printf("hub: releasing %s from the restore quarantine: %v", aid, err)
+		log.Printf("hub: releasing an agent from the restore quarantine: %v", redactAIDs(err))
 	}
 }
 
