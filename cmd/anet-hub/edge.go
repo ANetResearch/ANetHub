@@ -78,25 +78,42 @@ func startAdmission(ctx context.Context, f *hubFlags, srv *aghub.Server) error {
 		return err
 	}
 	if _, err := srv.TokenKeys(time.Now()); err != nil {
-		return fmt.Errorf("publishing the token keys: %w", err)
+		return err
 	}
 	go srv.RunPeerAdmissionJanitor(ctx)
 	return nil
+}
+
+// checkEdgeFlags refuses edge flags that cannot serve, before anything is
+// opened: QAD without the edge listener, the edge listener without the relay
+// URL. With a nil console it only reports.
+func checkEdgeFlags(f *hubFlags, c *console) (code int, bad bool) {
+	key := ""
+	switch {
+	case *f.edge.listen == "" && *f.edge.qadListen != "":
+		key = "edge.qad_needs_edge"
+	case *f.edge.listen != "" && *f.relayURL == "":
+		key = "edge.needs_relay_url"
+	default:
+		return 0, false
+	}
+	if c == nil {
+		r, _ := textRowFor(key)
+		return r.Exit, true
+	}
+	return c.say(key, nil), true
 }
 
 // startEdge starts the edge listener and QAD when --edge-listen is set, and
 // reads the certificate again every 12 hours and on SIGHUP. It returns nil
 // when there is no edge listener.
 func startEdge(ctx context.Context, f *hubFlags, srv *aghub.Server) (*edge.Edge, error) {
+	if code, bad := checkEdgeFlags(f, nil); bad {
+		return nil, fmt.Errorf("edge flags (exit %d)", code)
+	}
 	if *f.edge.listen == "" {
-		if *f.edge.qadListen != "" {
-			return nil, fmt.Errorf("--qad-listen needs --edge-listen")
-		}
 		handleHUP(ctx, nil)
 		return nil, nil
-	}
-	if *f.relayURL == "" {
-		return nil, fmt.Errorf("--edge-listen needs --relay-url, the relay URL the roster states")
 	}
 	certs, err := edge.LoadCerts(*f.edge.cert, *f.edge.key)
 	if err != nil {

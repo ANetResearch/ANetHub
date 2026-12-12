@@ -218,6 +218,14 @@ var hubText = []textRow{
 		Zh: "没有有效的报告提到端点 {value}，什么都没有改；请用 anet-hub peer reports 查看报告。",
 		En: "No active report names the endpoint {value}, so nothing was changed; see the reports with anet-hub peer reports."},
 
+	// The hub's start: edge listener flags that cannot serve (4.3.1).
+	{Key: "edge.needs_relay_url", Class: classC, Exit: 2, NextKind: nextChangeInput,
+		Zh: "--edge-listen 需要 --relay-url（名册为本 hub 列出的中继 URL）；请加上后重新启动 anet-hub。",
+		En: "--edge-listen needs --relay-url, the relay URL the roster lists for this hub; add it and start anet-hub again."},
+	{Key: "edge.qad_needs_edge", Class: classC, Exit: 2, NextKind: nextChangeInput,
+		Zh: "--qad-listen 需要 --edge-listen；请加上 --edge-listen 后重新启动 anet-hub。",
+		En: "--qad-listen needs --edge-listen; add --edge-listen and start anet-hub again."},
+
 	// Every subcommand: the data directory holds no hub.
 	{Key: "data.missing", Class: classC, Exit: 1, NextKind: nextChangeInput,
 		Zh: "{path} 里没有 hub 数据，什么都没有改；请用 --data 指向 anet-hub 运行时用的目录后重试。",

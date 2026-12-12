@@ -258,6 +258,9 @@ func beforeServing(f *hubFlags, fs *flag.FlagSet, c *console) (code int, done bo
 	if fs.NArg() > 0 {
 		return runSubcommand(c, fs.Arg(0), *f.data, fs.Args()[1:]), true
 	}
+	if code, bad := checkEdgeFlags(f, c); bad { // edge.go
+		return code, true
+	}
 	return 0, false
 }
 
