@@ -448,3 +448,49 @@ func TestWatchViaHubKeepsTheDAckUntilGot(t *testing.T) {
 		}
 	})
 }
+
+// flakyFed is a fakeFed whose status asks fail while fail is set.
+type flakyFed struct {
+	fakeFed
+	fail atomic.Bool
+}
+
+func (f *flakyFed) RelayStatus(ctx context.Context, peer string, body []byte) (*http.Response, error) {
+	if f.fail.Load() {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return f.fakeFed.RelayStatus(ctx, peer, body)
+}
+
+// A later ask at the peer that fails keeps the watch open and sends
+// nothing; the next ask that succeeds pushes the change (rev 5, 3.2).
+func TestWatchViaHubLaterAskFails(t *testing.T) {
+	peer := newPushHubAs(t, newHubIdentity(t), fastChannels)
+	h := newPushHub(t, fastChannels)
+	fed := &flakyFed{fakeFed: fakeFed{peer: peer.aid, store: peer.store}}
+	h.s.SetFederation(fed)
+	bob := peer.agent(t, "bob")
+	q := peer.queue(t, bob, uniqueCT(8))
+	handle, dack := random(16), random(80)
+	w := h.dialWatch(t)
+	w.send(map[string]any{"t": "watch", "via_hub": peer.aid,
+		"items": []map[string]any{{"rid": b64(q.RID), "handle": b64(handle)}}})
+	if st := w.expect("status"); st.items()[0].str("state") != "queued" {
+		t.Fatalf("%v", st)
+	}
+	fed.fail.Store(true)
+	h.s.PeerRowsGone([][]byte{q.RID})
+	w.quiet(300 * time.Millisecond)
+	fed.fail.Store(false)
+	if _, err := peer.store.StoreDAcks(bob.AID(), []aghub.AckItem{{ID: q.ID, Handle: handle, DAck: dack}}); err != nil {
+		t.Fatal(err)
+	}
+	h.s.PeerRowsGone([][]byte{q.RID})
+	f, err := w.readWithin(2 * time.Second)
+	if err != nil || f.items()[0].str("state") != "done" || f.items()[0].str("dack") != b64(dack) {
+		t.Fatalf("after a failed ask: %v %v", f, err)
+	}
+	if fed.asked.Load() < 2 {
+		t.Fatalf("%d asks", fed.asked.Load())
+	}
+}

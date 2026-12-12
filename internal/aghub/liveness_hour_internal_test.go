@@ -81,3 +81,26 @@ func TestLastSeenIsStoredToTheHour(t *testing.T) {
 		t.Fatalf("stored %q", got)
 	}
 }
+
+// A subscribed AID (a keep-alive tick every 25 seconds, each calling the
+// throttle) reads not quiet at every moment across three hours, and quiet
+// 70 minutes after the hour of its last write once the ticks stop (rev 5,
+// 8.1).
+func TestSubscribedNeverQuietAcrossHours(t *testing.T) {
+	th := newSeenThrottle()
+	start := time.Date(2026, 12, 12, 10, 37, 12, 0, time.UTC)
+	stored := ""
+	now := start
+	for ; now.Before(start.Add(3 * time.Hour)); now = now.Add(25 * time.Second) {
+		if th.due("a", now) {
+			stored = now.UTC().Truncate(time.Hour).Format(time.RFC3339)
+		}
+		if l := livenessFrom(stored, now); l.Quiet {
+			t.Fatalf("quiet at %s with the last write at %s", now, stored)
+		}
+	}
+	last, _ := time.Parse(time.RFC3339, stored)
+	if livenessFrom(stored, last.Add(QuietAfter-time.Second)).Quiet || !livenessFrom(stored, last.Add(QuietAfter+time.Second)).Quiet {
+		t.Fatalf("after the ticks stopped (last write %s)", stored)
+	}
+}

@@ -48,6 +48,9 @@ func TestPushSubRefusals(t *testing.T) {
 	p.subRefused(sub, "replayed")
 	other := h.dialPush(t)
 	other.subRefused(sub, "unauthorized")
+	// A sub whose ts is below the floor RC1 took from the accepted one,
+	// within the skew and correctly signed: ts_stale.
+	other.subRefused(other.subFrame(bob, subSpec{ts: signingNow().Add(-time.Minute)}), "ts_stale")
 
 	// A retired key: bob rotates; a sub signed with the old key is
 	// unauthorized, and the subscription it had ends with sub_err
@@ -65,6 +68,32 @@ func TestPushSubRefusals(t *testing.T) {
 	other.subRefused(map[string]any{"t": "sub", "aid": bob.AID(), "seq": seq, "ts": ts, "authority": h.authority,
 		"sig": relayauth.EncodeSig(sig), "after": 0}, "unauthorized")
 	other.subscribe(bob, 0)
+}
+
+// A key event ends the subscription with unauthorized and deletes no row;
+// a sub under the new key is accepted on the same connection and receives
+// the rows (rev 5, 3.1.3).
+func TestPushReSubAfterKeyEvent(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	bob := h.agent(t, "bob")
+	q := h.queue(t, bob, uniqueCT(8))
+	p := h.dialPush(t)
+	p.subscribe(bob, 0)
+	p.mailIDs(bob.AID(), 1)
+	if err := identitytest.Rotate(bob, uint64(time.Now().UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	register(t, h.srv, bob, "bob", nil)
+	if f := p.expect("sub_err"); f.str("reason") != "unauthorized" {
+		t.Fatalf("after the key event: %v", f)
+	}
+	if n, _ := h.store.RelayPending(bob.AID()); n != 1 {
+		t.Fatalf("%d rows queued after the key event, want 1", n)
+	}
+	p.subscribe(bob, 0)
+	if ids := p.mailIDs(bob.AID(), 1); ids[0] != q.ID {
+		t.Fatalf("after the re-sub: %v", ids)
+	}
 }
 
 // A deregistration ends the subscription: sub_err unknown_aid.
