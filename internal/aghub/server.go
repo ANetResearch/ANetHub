@@ -88,6 +88,13 @@ type Server struct {
 	// delivery is what the status checks keep in memory: their buckets
 	// and the delivery confirmation counters (dack.go).
 	delivery *deliveryState
+	// chans is the push channel, the watch channel and the long poll
+	// (hub wire 4, routes_h1.go); relayURL is --relay-url, whose
+	// authority a push subscription may name (push.go); sink is the
+	// mailbox event sink, when configured (eventsink.go).
+	chans    *channels
+	relayURL string
+	sink     *eventSink
 }
 
 // SetPeerEndpointResolver installs the federation hook for "where does
@@ -170,6 +177,7 @@ func NewServer(store *Store) *Server {
 	}
 	store.OnDeregistered(s.dropSessions)
 	store.OnKELExtended(s.dropSessions)
+	s.chans = newChannels(s)
 	return s
 }
 
@@ -288,8 +296,12 @@ const (
 	wireVersionHeader = wire3.Header
 )
 
-// WireVersion is the Hub wire contract version this build speaks.
+// WireVersion is the oldest Hub wire contract version this build speaks:
+// wire 3, the light-node route set (connectivity v2, 7.4).
 const WireVersion = wireVersion
+
+// WireVersion4 is the newest: hub wire 4 (anet 0.4.0).
+const WireVersion4 = wire3.Version4
 
 // RequiredAnet is the first anet release that speaks WireVersion. Every
 // refusal that tells a node to upgrade names it (the 426 of wire3.Contract,
@@ -394,6 +406,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /relay/status", s.hRelayStatus)
 	// A mailbox owner revokes delivery credentials it issued (revoke.go).
 	mux.HandleFunc("POST /mailbox/revoke", s.hMailboxRevoke)
+	// Hub wire 4: the push and watch channels (routes_h1.go).
+	s.routesH1(mux)
 	// There is no guest mode (A2A-DESIGN §9 row guest mode). The hub used to
 	// relay a browser visitor's messages under a hub-held identity, which
 	// made it a plaintext endpoint of the conversation; /guest/* is not
@@ -1856,17 +1870,28 @@ func withinSkew(ts uint64, now time.Time, skew time.Duration) bool {
 }
 
 // hRelayPoll returns a page of the caller's own mailbox, from after_id on
-// when the request names one, and whether more follows it (FS-H5).
+// when the request names one, and whether more follows it (FS-H5). In wire
+// 4 a request with wait_ms whose page is empty is held until a row for the
+// caller is committed or wait_ms is over (long poll, longpoll.go).
 func (s *Server) hRelayPoll(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.authRegistered(w, r, relayauth.ActionPoll, signedBodyLimit)
 	if !ok {
 		return
 	}
 	// An empty body asks for everything from the start; anything else is
-	// decoded strictly (core CORE-E7).
+	// decoded strictly (core CORE-E7), by the wire the request speaks: a
+	// wire-3 body with wait_ms has a member wire 3 does not take.
 	var req RelayPollRequest
+	var waitMS *uint64
 	if len(a.Body) > 0 {
-		if err := wire3.DecodeStrict(a.Body, &req); err != nil {
+		if wire3.Declared(r) == wire3.Version4 {
+			var v4 RelayPollRequestV4
+			if err := wire3.DecodeStrict(a.Body, &v4); err != nil {
+				wire3.RefuseDecode(w, err)
+				return
+			}
+			req, waitMS = RelayPollRequest{Limit: v4.Limit, AfterID: v4.AfterID}, v4.WaitMS
+		} else if err := wire3.DecodeStrict(a.Body, &req); err != nil {
 			wire3.RefuseDecode(w, err)
 			return
 		}
@@ -1876,16 +1901,57 @@ func (s *Server) hRelayPoll(w http.ResponseWriter, r *http.Request) {
 			Error: "The members limit and after_id cannot be negative; fix them and send again."})
 		return
 	}
+	if waitMS != nil && *waitMS > MaxWaitMS {
+		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonBadRequest,
+			Error: "The member wait_ms is at most 25000; fix it and send again."})
+		return
+	}
 	// Collecting mail is the liveness signal. Recorded here rather than
 	// at a heartbeat endpoint because this is the thing that actually
 	// matters: a node that asks for its mail is a node that will do the
 	// work, and a node that has stopped asking will not, whatever else it
-	// might still be answering.
-	s.store.SeenPolling(a.AID)
+	// might still be answering. A long poll is written at most once an
+	// hour (3.1.8).
+	if waitMS != nil {
+		s.store.SeenSubscribed(a.AID)
+	} else {
+		s.store.SeenPolling(a.AID)
+	}
+	var waiter *pollWaiter
+	if waitMS != nil && *waitMS > 0 {
+		// Listen before the first read, so that no row committed from
+		// now on goes unnoticed.
+		waiter = s.chans.polls.enter(a.AID)
+		s.store.bus.listenAID(a.AID, waiter)
+		defer func() {
+			s.store.bus.unlistenAID(a.AID, waiter)
+			s.chans.polls.leave(waiter)
+		}()
+	}
 	msgs, more, err := s.store.RelayPoll(a.AID, req.AfterID, req.Limit, s.limits.PollBudget)
 	if err != nil {
 		wire3.Internal(w, err)
 		return
+	}
+	if len(msgs) == 0 && waiter != nil {
+		s.chans.counters.longpollWaiting.Add(1)
+		var end holdEnd
+		var herr error
+		msgs, more, end, herr = s.holdPoll(r, waiter, a, req, time.Duration(*waitMS)*time.Millisecond)
+		s.chans.counters.longpollWaiting.Add(-1)
+		switch end {
+		case holdCallerGone:
+			return
+		case holdKeyChanged:
+			writeAuthFailure(w, &authFailure{code: http.StatusUnauthorized, reason: wire3.ReasonKeyRetired})
+			return
+		case holdDeregistered:
+			writeAuthFailure(w, &authFailure{code: http.StatusUnauthorized, reason: wire3.ReasonUnauthorized})
+			return
+		case holdFailed:
+			wire3.Internal(w, errors.New("holding a long poll: "+redactAIDs(herr)))
+			return
+		}
 	}
 	out := RelayPollResponse{Messages: make([]RelayEnvelopeView, 0, len(msgs)), More: more}
 	for _, m := range msgs {
@@ -1894,6 +1960,69 @@ func (s *Server) hRelayPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	out.KeyStateNotice, out.KeyStateNoticeError = s.noticeAnswer(a.AID)
 	writeJSON(w, http.StatusOK, out)
+}
+
+// holdEnd is how a held long poll ended.
+type holdEnd int
+
+const (
+	// holdAnswer: answer the page holdPoll returned (rows, or an empty
+	// page when the wait is over, a newer long poll of the AID took its
+	// place or the hub stops).
+	holdAnswer holdEnd = iota
+	// holdCallerGone: the request is gone; nothing is written.
+	holdCallerGone
+	// holdKeyChanged: the AID's key history changed while it waited
+	// (401 key_retired): a poll speaks for its AID only under the key it
+	// was signed with.
+	holdKeyChanged
+	// holdDeregistered: the AID was deregistered while it waited (401
+	// unauthorized), never an empty 200.
+	holdDeregistered
+	// holdFailed: the store failed (500 internal), never an empty page.
+	holdFailed
+)
+
+// holdPoll waits, for at most wait, for a row of a's mailbox above the
+// cursor. It ends when a row is committed, the wait is over, a newer long
+// poll of the AID took its place, the hub stops, the caller goes away, or a
+// key event or a deregistration of the AID ended it; except for a caller
+// that went away, the AID's registration and key history are read again
+// before the answer.
+func (s *Server) holdPoll(r *http.Request, waiter *pollWaiter, a authed, req RelayPollRequest, wait time.Duration) ([]RelayMessage, bool, holdEnd, error) {
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	for {
+		mail := false
+		select {
+		case <-waiter.mail:
+			mail = true
+		case <-waiter.preempted:
+		case <-t.C:
+		case <-s.chans.ctx.Done():
+		case <-r.Context().Done():
+			return nil, false, holdCallerGone, nil
+		}
+		cur, err := s.store.AgentKEL(a.AID)
+		switch {
+		case err != nil && !s.store.KnowsAgent(a.AID):
+			return nil, false, holdDeregistered, nil
+		case err != nil:
+			return nil, false, holdFailed, err
+		case !bytes.Equal(cur, a.KEL):
+			return nil, false, holdKeyChanged, nil
+		}
+		if !mail {
+			return nil, false, holdAnswer, nil
+		}
+		msgs, more, err := s.store.RelayPoll(a.AID, req.AfterID, req.Limit, s.limits.PollBudget)
+		if err != nil {
+			return nil, false, holdFailed, err
+		}
+		if len(msgs) > 0 {
+			return msgs, more, holdAnswer, nil
+		}
+	}
 }
 
 // hRelayAck deletes envelopes the caller has processed and keeps their

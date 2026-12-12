@@ -61,7 +61,11 @@ func Write(w http.ResponseWriter, rf Refusal) {
 		body, _ = Body(rf)
 	}
 	h := w.Header()
-	h.Set(Header, versionText) // Contract stamps it too; a refusal states it wherever it is written
+	// Contract stamps the wire of the caller (StampAnswer); a refusal
+	// written where nothing stamped one states wire 3.
+	if h.Get(Header) == "" {
+		h.Set(Header, versionText)
+	}
 	h.Set("Content-Type", "application/json")
 	h.Del("Content-Length")
 	if Waits(info.status) {
@@ -100,7 +104,8 @@ func RetryAfterSeconds(d time.Duration) string {
 
 // Body encodes rf: reason and error first, then the extra members in
 // name order, then a newline. The same refusal is always the same bytes.
-// wire_too_old always carries required_wire and required_anet.
+// wire_too_old always carries required_wire and required_anet (wire 3 and
+// anet 0.3.0 unless rf.Extra names others).
 func Body(rf Refusal) ([]byte, error) {
 	info, ok := reasons[rf.Reason]
 	if !ok {
@@ -117,8 +122,14 @@ func Body(rf Refusal) ([]byte, error) {
 		}
 	}
 	if rf.Reason == ReasonWireTooOld {
-		extra["required_wire"] = Version
-		extra["required_anet"] = RequiredAnet
+		// Wire 3 unless the call site names the wire a route needs (a
+		// wire-4 route, RefuseNotWire4).
+		if _, ok := extra["required_wire"]; !ok {
+			extra["required_wire"] = Version
+		}
+		if _, ok := extra["required_anet"]; !ok {
+			extra["required_anet"] = RequiredAnet
+		}
 	}
 	names := make([]string, 0, len(extra))
 	for k := range extra {

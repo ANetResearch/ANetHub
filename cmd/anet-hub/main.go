@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,6 +49,14 @@ type hubFlags struct {
 	pollBudget        *int64
 	registerPerMinute *float64
 	registerBurst     *int
+	// Hub wire 4: the push and watch channels (connectivity v2, 3.1, 3.2,
+	// 4.3.1). See aghub.ChannelLimits.
+	relayURL        *string
+	pushMax         *int
+	pushMaxProxied  *int
+	watchMax        *int
+	watchMaxProxied *int
+	mailboxEvents   *string
 }
 
 func defineFlags(fs *flag.FlagSet) *hubFlags {
@@ -80,7 +90,28 @@ func defineFlags(fs *flag.FlagSet) *hubFlags {
 	f.registerPerMinute = fs.Float64("register-rate", def.RegisterPerMinute,
 		"per-client-IP /register token refill, per minute (429 when empty)")
 	f.registerBurst = fs.Int("register-burst", def.RegisterBurst, "per-client-IP /register token bucket size")
+	chans := aghub.DefaultChannelLimits()
+	f.relayURL = fs.String("relay-url", "",
+		"this hub's relay URL (e.g. https://hub.example.org:8443/), as the roster states it; its host and port "+
+			"are an authority push subscriptions may be signed for, besides the host of -public-url")
+	f.pushMax = fs.Int("push-max", chans.PushMax,
+		"push connections this hub keeps at most (503 overloaded above it)")
+	f.pushMaxProxied = fs.Int("push-max-proxied", chans.PushMaxProxied,
+		"push connections through the reverse proxy (a loopback peer) at most; each costs the proxy two connections")
+	f.watchMax = fs.Int("watch-max", chans.WatchMax,
+		"watch connections this hub keeps at most (503 overloaded above it)")
+	f.watchMaxProxied = fs.Int("watch-max-proxied", chans.WatchMaxProxied,
+		"watch connections through the reverse proxy (a loopback peer) at most")
+	f.mailboxEvents = fs.String("mailbox-events", "",
+		"Unix datagram socket told the recipient of every queued envelope, for anet-push "+
+			"(e.g. unix:///run/anet-hub/events.sock); empty: none")
 	return f
+}
+
+// channelLimits collects the push and watch channel flags.
+func (f *hubFlags) channelLimits() aghub.ChannelLimits {
+	return aghub.ChannelLimits{PushMax: *f.pushMax, PushMaxProxied: *f.pushMaxProxied,
+		WatchMax: *f.watchMax, WatchMaxProxied: *f.watchMaxProxied}
 }
 
 // daysText writes d as days, hours and minutes ("14 days 22 h 55 min"), for
@@ -231,8 +262,8 @@ func beforeServing(f *hubFlags, fs *flag.FlagSet, c *console) (code int, done bo
 // operator has to know about the binary in hand before starting it: a data
 // directory another release wrote is refused, not converted (core CORE-V4).
 func versionLine() string {
-	return fmt.Sprintf("anet-hub %s (wire %d, nodes need anet >= %s; commit %s, built %s)",
-		version.V, aghub.WireVersion, aghub.RequiredAnet, version.Commit, version.BuiltAt)
+	return fmt.Sprintf("anet-hub %s (wire %d and wire %d, nodes need anet >= %s; commit %s, built %s)",
+		version.V, aghub.WireVersion, aghub.WireVersion4, aghub.RequiredAnet, version.Commit, version.BuiltAt)
 }
 
 func main() {
@@ -278,11 +309,29 @@ func main() {
 	if err := srv0.SetPublicURL(*f.publicURL); err != nil {
 		log.Fatalf("anet-hub: -public-url: %v", err)
 	}
+	if err := srv0.SetRelayURL(*f.relayURL); err != nil {
+		log.Fatalf("anet-hub: --relay-url: %v", err)
+	}
+	limits := f.channelLimits()
+	if err := limits.Check(); err != nil {
+		log.Fatalf("anet-hub: channel limits: %v", err)
+	}
+	srv0.SetChannelLimits(limits)
+	if *f.mailboxEvents != "" {
+		path, err := aghub.ParseEventSinkURL(*f.mailboxEvents)
+		if err != nil {
+			log.Fatalf("anet-hub: --mailbox-events: %v", err)
+		}
+		srv0.SetMailboxEvents(path)
+	}
 	// This hub's own AID names the ledger it settles on (hub:<aid>), so a
 	// credit here is visibly not a credit somewhere else. It is also bound
 	// into every relayauth v2 signature, so a signature made for this hub
 	// is refused by any other.
 	srv0.SetHubAID(hubID.AID)
+	if len(srv0.PushAuthorities()) == 0 {
+		log.Printf("anet-hub: no -public-url or --relay-url: the push channel takes no subscription until one is set")
+	}
 	// startIdentity handed the store the identity settlements and supply
 	// epochs are signed with, so a payer holds a receipt it can show
 	// without asking this hub to agree.
@@ -338,11 +387,59 @@ func main() {
 		}
 	}()
 
+	// The counters of the push and watch channels, hourly: numbers only,
+	// no AID, rid, handle, dack or address (connectivity v2, 3.1.9).
+	go logChannelCounters(ctx, srv0, time.Hour)
+
 	<-ctx.Done()
 	log.Println("anet-hub: shutting down")
+	// The push and watch connections are hijacked, so the HTTP server's
+	// Shutdown does not see them; long polls end with their empty page.
+	// The channels have 2 seconds of their own, after which the hub ends
+	// the connections whose peers did not answer the close, and the HTTP
+	// server then has its full 5 seconds to drain requests.
+	cctx, ccancel := context.WithTimeout(context.Background(), channelShutdownBudget)
+	srv0.ShutdownChannels(cctx)
+	ccancel()
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(sctx)
+}
+
+// channelShutdownBudget is how long the push and watch connections are
+// given to close on shutdown before the hub ends them.
+const channelShutdownBudget = 2 * time.Second
+
+// logChannelCounters logs the channel counters every interval until ctx
+// ends.
+func logChannelCounters(ctx context.Context, srv *aghub.Server, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			log.Printf("anet-hub: channels: %s", channelCountersLine(srv.ChannelCounters()))
+		}
+	}
+}
+
+// channelCountersLine is the counters as name=value pairs, by name.
+func channelCountersLine(c map[string]int64) string {
+	names := make([]string, 0, len(c))
+	for k := range c {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for i, k := range names {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "%s=%d", k, c[k])
+	}
+	return b.String()
 }
 
 // readHeaderTimeout bounds the reading of a request's headers, for every

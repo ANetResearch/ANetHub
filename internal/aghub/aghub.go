@@ -175,6 +175,9 @@ type Store struct {
 	kids kidCache
 	// dack is the row count of relay_dack, once counted (dack.go).
 	dack dackState
+	// dackVia is the per-peer row counts and evictions of relay_dack_via
+	// (peer_dack.go), under mu.
+	dackVia dackViaState
 	// dirNotice, when a test sets it, gives the witness notice a directory
 	// entry carries instead of the notice cache (directory.go dirNoticeOf).
 	dirNotice func(q rowQuerier, aid string) ([]byte, error)
@@ -186,6 +189,12 @@ type Store struct {
 	// (restore.go).
 	quarantine quarantineState
 	hwm        hwmState
+	// bus tells the push channel, the long poll and the watch channel what
+	// changed in the mailboxes (bus.go).
+	bus *mailBus
+	// seen is when this process last wrote each AID's liveness for a
+	// long poll or a push subscription (liveness.go SeenSubscribed).
+	seen *seenThrottle
 }
 
 // kelHooks are the callbacks a Store runs after it stored new key events of
@@ -269,8 +278,12 @@ func Open(dir string) (*Store, error) {
 	s := &Store{dir: dir, db: db, quota: relayQuota{
 		messages: DefaultLimits().MailboxMessages,
 		bytes:    DefaultLimits().MailboxBytes,
-	}}
+	}, bus: newMailBus(), seen: newSeenThrottle()}
 	if err := s.createSchema(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.ensureDAckVia(); err != nil {
 		db.Close()
 		return nil, err
 	}

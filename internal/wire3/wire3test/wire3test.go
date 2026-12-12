@@ -270,7 +270,7 @@ func checkErrorEntry(t *testing.T, file string, i int, e Response) wire3.Reason 
 	}
 	rec := httptest.NewRecorder()
 	wire3.Write(rec, rf)
-	check(t, where, nil, e, rec.Result().StatusCode, rec.Header(), rec.Body.Bytes())
+	check(t, where, nil, e, wire3.Version, rec.Result().StatusCode, rec.Header(), rec.Body.Bytes())
 	return reason
 }
 
@@ -331,7 +331,7 @@ func runCase(t *testing.T, env *Env, c Case) {
 	want := c.Response
 	want.Body = json.RawMessage(sub(string(want.Body)))
 	want.BodyHas = json.RawMessage(sub(string(want.BodyHas)))
-	check(t, c.Name, sub, want, rec.Result().StatusCode, rec.Header(), rec.Body.Bytes())
+	check(t, c.Name, sub, want, wire3.AnswerWire(req), rec.Result().StatusCode, rec.Header(), rec.Body.Bytes())
 }
 
 func headerValues(raw json.RawMessage) ([]string, error) {
@@ -347,8 +347,9 @@ func headerValues(raw json.RawMessage) ([]string, error) {
 }
 
 // check compares one response with what is expected, then holds it to the
-// wire-3 contract (G1, CORE-V1).
-func check(t *testing.T, where string, sub func(string) string, want Response, status int, hdr http.Header, body []byte) {
+// wire-3 contract (G1, CORE-V1) for a response of wire answer (3, or 4 for
+// a request that declared wire 4 or newer).
+func check(t *testing.T, where string, sub func(string) string, want Response, answer int, status int, hdr http.Header, body []byte) {
 	t.Helper()
 	if status != want.Status {
 		t.Errorf("%s: status %d, want %d (body %s)", where, status, want.Status, body)
@@ -395,19 +396,26 @@ func check(t *testing.T, where string, sub func(string) string, want Response, s
 			t.Errorf("%s: body %s\ndoes not have %s (%s)", where, body, want.BodyHas, missing)
 		}
 	}
-	for _, p := range Contract(status, hdr, body) {
+	for _, p := range ContractWire(answer, status, hdr, body) {
 		t.Errorf("%s: %s", where, p)
 	}
 }
 
-// Contract lists how one hub response breaks the wire-3 contract: it must
-// carry X-ANet-Wire: 3, and an error must be a G1 body (see the package
-// comment). It is exported for tests that check responses outside a
-// fixture file.
+// Contract lists how one hub response to a wire-3 request breaks the
+// wire-3 contract: it must carry X-ANet-Wire: 3, and an error must be a G1
+// body (see the package comment). It is exported for tests that check
+// responses outside a fixture file.
 func Contract(status int, hdr http.Header, body []byte) []string {
+	return ContractWire(wire3.Version, status, hdr, body)
+}
+
+// ContractWire is Contract for a response that states wire answer: 3 for
+// a request of wire 3 or of none, 4 for one that declared wire 4 or newer
+// (wire3.AnswerWire). The error body is the same G1 body on both wires.
+func ContractWire(answer int, status int, hdr http.Header, body []byte) []string {
 	var out []string
-	if got := hdr.Values(wire3.Header); len(got) != 1 || got[0] != strconv.Itoa(wire3.Version) {
-		out = append(out, fmt.Sprintf("%s is %q, want %q on every response (CORE-V1)", wire3.Header, got, strconv.Itoa(wire3.Version)))
+	if got := hdr.Values(wire3.Header); len(got) != 1 || got[0] != strconv.Itoa(answer) {
+		out = append(out, fmt.Sprintf("%s is %q, want %q on every response (CORE-V1)", wire3.Header, got, strconv.Itoa(answer)))
 	}
 	if status < 400 {
 		return out

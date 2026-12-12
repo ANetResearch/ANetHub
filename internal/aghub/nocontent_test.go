@@ -424,7 +424,7 @@ func TestStatsReportOnlineNodesAndVersion(t *testing.T) {
 	if st := get(); st.OnlineNodes != 0 || st.Version == "" {
 		t.Fatalf("no poll recorded: online=%d version=%q", st.OnlineNodes, st.Version)
 	}
-	if err := store.SetLastSeenForTest(prov.AID(), time.Now().Add(-10*time.Minute)); err != nil {
+	if err := store.SetLastSeenForTest(prov.AID(), time.Now().UTC().Truncate(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SetLastSeenForTest(req.AID(), time.Now().Add(-3*time.Hour)); err != nil {

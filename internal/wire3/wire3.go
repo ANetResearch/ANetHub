@@ -11,15 +11,23 @@
 //
 // The contract, in one place:
 //
-//   - Every hub request carries X-ANet-Wire: 3 and every hub response
-//     carries it back.
-//   - A caller that declares a newer wire is refused everywhere (400
+//   - A hub request carries X-ANet-Wire: 3 or 4 (core CORE-V1; connectivity
+//     v2, 7.4), and every hub response carries a wire back: 4 to a caller
+//     that declared 4 (or a newer wire), 3 to every other caller. A wire-3
+//     caller (the ANet Card, a 0.3.x daemon) therefore reads exactly the
+//     answers of a wire-3 hub.
+//   - A caller that declares a newer wire than 4 is refused everywhere (400
 //     wire_too_new): it may send members this hub would not understand.
-//   - A caller that declares an older wire, or none, is refused (426
+//   - A caller that declares an older wire than 3, or none, is refused (426
 //     wire_too_old, with required_wire and required_anet) on every route
 //     that writes (any method but GET, HEAD and OPTIONS) and on every
 //     /relay/* and /fed/* route. Read-only GET routes stay open to browsers
 //     and people, and a CORS preflight (OPTIONS) is not asked for it.
+//   - The routes of wire 4 (/v4/* and /fed/v4/*, whatever the method) take
+//     wire 4 only: any other caller is refused with 426 wire_too_old naming
+//     wire 4 and anet 0.4.0. Wire 3 keeps every route it had, with wire-3
+//     semantics; a route that takes a wire-4 member refuses it from a
+//     wire-3 caller as an unknown member.
 //   - An error body is {"reason": <code>, "error": <one English sentence>,
 //     …more members}; a refusal that asks the caller to wait carries
 //     Retry-After. A daemon branches on reason only; error is shown only
@@ -40,17 +48,30 @@ import (
 )
 
 const (
-	// Version is the hub wire contract this hub speaks.
+	// Version is hub wire 3, the oldest wire this hub speaks: the wire of
+	// the light-node route set (the ANet Card, ANet Local) and of every
+	// route that existed before wire 4.
 	Version = 3
+	// Version4 is hub wire 4 (anet 0.4.0): the push and watch channels,
+	// the /v4 and /fed/v4 routes and the wire-4 members of older routes.
+	Version4 = 4
+	// Newest is the newest wire this hub speaks.
+	Newest = Version4
 	// Header carries the wire version on every request and response.
 	Header = "X-ANet-Wire"
 	// RequiredAnet is the first anet release that speaks Version. A 426
 	// names it, so the node's operator knows what to install.
 	RequiredAnet = "0.3.0"
+	// RequiredAnet4 is the first anet release that speaks Version4; the 426
+	// of a wire-4 route names it.
+	RequiredAnet4 = "0.4.0"
 )
 
-// versionText is Version as the header value.
-var versionText = strconv.Itoa(Version)
+// versionText and version4Text are the header values of the two wires.
+var (
+	versionText  = strconv.Itoa(Version)
+	version4Text = strconv.Itoa(Version4)
+)
 
 // declared is what a request says about its wire version.
 type declared int
@@ -58,8 +79,9 @@ type declared int
 const (
 	declaredCurrent declared = iota // exactly Version
 	declaredOlder                   // a smaller number, nothing, or nothing readable
-	declaredNewer                   // a larger number
+	declaredNewer                   // a larger number than Newest
 	declaredTwice                   // the header more than once
+	declared4                       // exactly Version4
 )
 
 // declaredWire reads X-ANet-Wire. A value that is not a decimal number is
@@ -90,10 +112,76 @@ func declaredWire(r *http.Request) declared {
 	switch {
 	case n == Version:
 		return declaredCurrent
-	case n > Version:
+	case n == Version4:
+		return declared4
+	case n > Newest:
 		return declaredNewer
 	}
 	return declaredOlder
+}
+
+// Declared is the hub wire a request speaks: Version4 or Version when its
+// X-ANet-Wire says exactly that, once; 0 for any other request (none, an
+// older wire, a newer one, the header twice). A handler that serves both
+// wires branches on it; one that serves wire 4 only refuses anything else.
+func Declared(r *http.Request) int {
+	switch declaredWire(r) {
+	case declared4:
+		return Version4
+	case declaredCurrent:
+		return Version
+	}
+	return 0
+}
+
+// AnswerWire is the wire a response to r states: Version4 to a caller that
+// declared wire 4 or a newer one, Version to every other caller, so that a
+// wire-3 caller, or one that declares nothing, reads what a wire-3 hub
+// answered.
+func AnswerWire(r *http.Request) int {
+	switch declaredWire(r) {
+	case declared4, declaredNewer:
+		return Version4
+	}
+	return Version
+}
+
+// StampAnswer sets X-ANet-Wire on w to the wire a response to r states
+// (AnswerWire).
+func StampAnswer(w http.ResponseWriter, r *http.Request) {
+	if AnswerWire(r) == Version4 {
+		w.Header().Set(Header, version4Text)
+		return
+	}
+	w.Header().Set(Header, versionText)
+}
+
+// V4Plane reports whether r is for a route of wire 4 only: /v4/* or
+// /fed/v4/*.
+func V4Plane(r *http.Request) bool {
+	p := path.Clean("/" + r.URL.Path)
+	for _, plane := range []string{"/v4", "/fed/v4"} {
+		if p == plane || strings.HasPrefix(p, plane+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// sentenceWire4Required is the error of a 426 on a wire-4 route.
+const sentenceWire4Required = "This route is part of hub wire 4 and needs anet 0.4.0 or later; update anet (anet update) and send again."
+
+// RefuseNotWire4 is the refusal of a wire-4 route to a caller of another
+// wire: 426 wire_too_old naming wire 4 and anet 0.4.0, or 400 wire_too_new
+// to a caller of a newer wire.
+func RefuseNotWire4(w http.ResponseWriter, r *http.Request) {
+	StampAnswer(w, r)
+	if declaredWire(r) == declaredNewer {
+		Write(w, Refusal{Reason: ReasonWireTooNew})
+		return
+	}
+	Write(w, Refusal{Reason: ReasonWireTooOld, Error: sentenceWire4Required,
+		Extra: map[string]any{"required_wire": Version4, "required_anet": RequiredAnet4}})
 }
 
 // gated reports whether a caller of an older wire is refused here: every
@@ -114,10 +202,11 @@ func gated(r *http.Request) bool {
 	return false
 }
 
-// Contract enforces the wire-3 contract in front of next: it stamps
-// X-ANet-Wire on every response, refuses a caller of another wire as the
-// package comment describes, and refuses U+0000 in the request path, the
-// query and the X-ANet-* headers before any handler parses them (CheckRequest).
+// Contract enforces the hub wire contract in front of next: it stamps
+// X-ANet-Wire on every response (StampAnswer), refuses a caller of another
+// wire as the package comment describes, and refuses U+0000 in the request
+// path, the query and the X-ANet-* headers before any handler parses them
+// (CheckRequest).
 //
 // A CORS preflight (OPTIONS) is not asked for the header: a browser sends
 // it without custom headers, and it carries no body. It is refused like
@@ -128,8 +217,9 @@ func gated(r *http.Request) bool {
 // request the first one let through and decides the same way.
 func Contract(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(Header, versionText)
-		switch declaredWire(r) {
+		StampAnswer(w, r)
+		d := declaredWire(r)
+		switch d {
 		case declaredNewer:
 			Write(w, Refusal{Reason: ReasonWireTooNew})
 			return
@@ -139,9 +229,17 @@ func Contract(next http.Handler) http.Handler {
 			return
 		case declaredOlder:
 			if r.Method != http.MethodOptions && gated(r) {
+				if V4Plane(r) {
+					RefuseNotWire4(w, r)
+					return
+				}
 				Write(w, Refusal{Reason: ReasonWireTooOld})
 				return
 			}
+		}
+		if d != declared4 && r.Method != http.MethodOptions && V4Plane(r) {
+			RefuseNotWire4(w, r)
+			return
 		}
 		if err := CheckRequest(r); err != nil {
 			RefuseDecode(w, err)

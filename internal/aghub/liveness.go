@@ -3,6 +3,7 @@ package aghub
 import (
 	"database/sql"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/ANetResearch/ANetHub/internal/wire3"
@@ -17,7 +18,8 @@ import (
 // waits for a poll that is never coming. Nothing errors. The requester
 // waits.
 //
-// The signal is the poll. Not the registration, which is a claim made
+// The signal is collecting mail: a poll, a long poll or a push
+// subscription. Not the registration, which is a claim made
 // once and never re-examined; not a heartbeat endpoint, which is a second
 // thing that can be true while the first is false. A node that collects
 // its mail is a node that will do the work — that is the only liveness
@@ -31,14 +33,26 @@ import (
 // reported, not a sentence that gets carried out. Leaving stays the
 // agent's own signed act.
 
-// QuietAfter is how long without collecting mail before an agent is
-// reported as quiet.
+// SeenEvery is the period of the liveness writes of an AID that collects
+// its mail by push subscription or long poll (connectivity v2, 3.1.8 and
+// 3.1.9, rev 5): one write at the subscription or the first long poll, then
+// one at the first keep-alive tick (or long poll) of each new UTC hour, at
+// most one per UTC hour. A node on the push channel costs this hub no
+// database write per poll, because it makes none.
+const SeenEvery = time.Hour
+
+// QuietAfter is how long after the UTC hour of its last collection an agent
+// is reported as quiet.
 //
-// An hour, which is generous against the five-second default poll: a node
-// that has not asked for its mail in seven hundred poll intervals is not
-// having a bad minute. Short enough that a requester finds out before
-// waiting all day for an answer.
-const QuietAfter = time.Hour
+// SeenEvery and a margin: a subscribed node's liveness is written in every
+// UTC hour, at the first keep-alive tick of the hour, so an agent that keeps
+// its subscription never reads as quiet between two writes. Quiet is judged
+// on the last collection truncated to its UTC hour, the value that is
+// published, so the moment the flag changes says nothing finer than the hour
+// (SSR-H18; connectivity v2, 3.1.9, rev 5). A node that polls (the ANet Card,
+// at most every three minutes) is written at every poll. Short enough that a
+// requester finds out before waiting all day for an answer.
+const QuietAfter = SeenEvery + 10*time.Minute
 
 // AbandonedAfter is how long before an agent stops being listed by
 // default.
@@ -51,20 +65,93 @@ const QuietAfter = time.Hour
 // from being listed again.
 const AbandonedAfter = 30 * 24 * time.Hour
 
-// SeenPolling records that an agent collected its mail.
+// SeenPolling records that an agent collected its mail by a short poll
+// (POST /relay/poll without wait_ms), at every poll.
 //
 // Best-effort on purpose: a failure here must never fail the poll. The
 // agent is doing exactly the right thing and refusing to hand over its
 // mail because we could not write a timestamp would be an absurd trade.
 func (s *Store) SeenPolling(aid string) {
+	now := time.Now()
+	s.writeSeen(aid, now)
+	s.seen.wrote(aid, now)
+}
+
+// SeenSubscribed records that an agent collects its mail by a push
+// subscription or a long poll (POST /relay/poll with wait_ms): written at
+// most once per UTC hour per AID (connectivity v2, 3.1.8, 3.1.9, rev 5). The
+// push channel calls it at every accepted sub and at every keep-alive tick
+// of a subscription; only the first call in each UTC hour writes. Liveness
+// is stored and published only to the hour (SSR-H18). It reports whether it
+// wrote.
+func (s *Store) SeenSubscribed(aid string) bool {
+	now := time.Now()
+	if !s.seen.due(aid, now) {
+		return false
+	}
+	s.writeSeen(aid, now)
+	return true
+}
+
+// writeSeen writes aid's last_seen_at, best effort, truncated to the UTC
+// hour: no finer time of a collection, and so of a node's connection, is
+// stored (SSR-H18).
+func (s *Store) writeSeen(aid string, now time.Time) {
 	if _, err := s.db.Exec(
 		`UPDATE agent SET last_seen_at=? WHERE aid=?`,
-		time.Now().UTC().Format(time.RFC3339Nano), aid); err != nil {
-		// Not logged: a poll happens every few seconds per agent, and a
-		// broken column would produce a line per poll per agent. The
-		// symptom an operator would see is every agent reported quiet,
-		// which is loud enough.
+		now.UTC().Truncate(time.Hour).Format(time.RFC3339), aid); err != nil {
+		// Not logged: a broken column would produce a line per poll per
+		// agent. The symptom an operator would see is every agent
+		// reported quiet, which is loud enough.
 		_ = err
+	}
+}
+
+// seenThrottle is the UTC hour in which this process last wrote each AID's
+// liveness. It is only memory: after a restart the first subscription of
+// each AID writes. An entry of an earlier hour is useless (the next call
+// writes anyway) and is dropped by the sweep, so the map holds at most the
+// AIDs that collected mail in the current hour.
+type seenThrottle struct {
+	mu    sync.Mutex
+	at    map[string]time.Time
+	swept time.Time
+}
+
+func newSeenThrottle() *seenThrottle { return &seenThrottle{at: map[string]time.Time{}} }
+
+// due reports whether aid's liveness is to be written at now (not yet in
+// now's UTC hour), and if so records the hour as written.
+func (t *seenThrottle) due(aid string, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sweepLocked(now)
+	h := now.UTC().Truncate(SeenEvery)
+	if last, ok := t.at[aid]; ok && last.Equal(h) {
+		return false
+	}
+	t.at[aid] = h
+	return true
+}
+
+// wrote records a write of aid's liveness at now.
+func (t *seenThrottle) wrote(aid string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sweepLocked(now)
+	t.at[aid] = now.UTC().Truncate(SeenEvery)
+}
+
+func (t *seenThrottle) sweepLocked(now time.Time) {
+	if now.Sub(t.swept) < 10*time.Minute {
+		return
+	}
+	t.swept = now
+	h := now.UTC().Truncate(SeenEvery)
+	for aid, at := range t.at {
+		if !at.Equal(h) {
+			delete(t.at, aid)
+		}
 	}
 }
 
@@ -115,7 +202,8 @@ func livenessFrom(lastSeen string, now time.Time) Liveness {
 		// Not a time this hub wrote; it states nothing it cannot read.
 		return Liveness{}
 	}
-	return Liveness{LastSeen: t.UTC().Truncate(time.Hour).Format(time.RFC3339), Quiet: now.Sub(t) > QuietAfter}
+	h := t.UTC().Truncate(time.Hour)
+	return Liveness{LastSeen: h.Format(time.RFC3339), Quiet: now.Sub(h) > QuietAfter}
 }
 
 // toTheHour restates an RFC3339 time to the hour, UTC; "" for one that does

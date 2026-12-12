@@ -3,7 +3,8 @@ module github.com/ANetResearch/ANetHub
 go 1.26.6
 
 require (
-	github.com/ANetResearch/ANetCore v0.16.1
+	github.com/ANetResearch/ANetCore v0.17.1
+	github.com/coder/websocket v1.8.14
 	github.com/fxamacker/cbor/v2 v2.9.2
 	golang.org/x/term v0.45.0
 	modernc.org/sqlite v1.56.0

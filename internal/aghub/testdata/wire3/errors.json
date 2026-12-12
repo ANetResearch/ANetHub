@@ -32,6 +32,13 @@
       }
     },
     {
+      "status": 403,
+      "body": {
+        "reason": "bad_authority",
+        "error": "The subscription is signed for an authority that is not this hub's; sign it for the host and port you dialled, at the hub you dialled."
+      }
+    },
+    {
       "status": 400,
       "body": {
         "reason": "bad_envelope",
@@ -43,6 +50,13 @@
       "body": {
         "reason": "bad_exp",
         "error": "The envelope's expiry time is further ahead than this hub accepts; seal it again with a nearer expiry."
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "reason": "bad_frame",
+        "error": "The frame is not one this channel takes (an unknown or missing member, a wrong type, a duplicate member); the connection is closed."
       }
     },
     {
@@ -65,6 +79,13 @@
         "reason": "bucket_too_narrow",
         "error": "The directory query asks for more prefix bits than this hub serves; query again with at most max_bits bits.",
         "max_bits": 12
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "endpoint_banned",
+        "error": "This endpoint is banned at this hub; use the relay of another hub, or ask this hub's operator."
       }
     },
     {
@@ -110,6 +131,13 @@
       "body": {
         "reason": "invite_removed",
         "error": "Hubs no longer use invites; register without one and send the admit command to the operator."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "issuance_banned",
+        "error": "This identity obtains no admission tokens at this hub; retrying will not help."
       }
     },
     {
@@ -184,6 +212,44 @@
       "body": {
         "reason": "not_peer",
         "error": "This hub does not federate with yours; ask both operators to add each other as peers."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "not_roster_hub",
+        "error": "The caller is not a hub of the current roster; only roster hubs may make this request."
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "reason": "not_subscribed",
+        "error": "This connection does not carry the named identity; subscribe it first."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "not_witness",
+        "error": "This hub is not the identity's witness and signs no notice for it; take the notice from the home hub."
+      }
+    },
+    {
+      "status": 503,
+      "headers": {
+        "Retry-After": "30"
+      },
+      "body": {
+        "reason": "overloaded",
+        "error": "This hub has no room for another connection now; connect again after the seconds in Retry-After, or use long poll meanwhile."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "pop_invalid",
+        "error": "The proof of possession of the endpoint key does not verify; sign it again with the endpoint's current key."
       }
     },
     {
@@ -302,6 +368,16 @@
       }
     },
     {
+      "status": 503,
+      "headers": {
+        "Retry-After": "30"
+      },
+      "body": {
+        "reason": "shutdown",
+        "error": "This hub is stopping; connect again after the seconds in Retry-After."
+      }
+    },
+    {
       "status": 429,
       "headers": {
         "Retry-After": "30"
@@ -312,6 +388,44 @@
       }
     },
     {
+      "status": 507,
+      "headers": {
+        "Retry-After": "30"
+      },
+      "body": {
+        "reason": "standby_full",
+        "error": "This hub holds the most standby mailboxes it may; open the standby mailbox at another roster hub."
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "reason": "standby_is_witness",
+        "error": "This hub is the identity's witness; register here instead of opening a standby mailbox."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "standby_notice_invalid",
+        "error": "The witness notice does not verify, is not about the tip of the key history sent, or is more than 6 hours old; fetch a fresh notice from the home hub and send again."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "standby_notice_stale",
+        "error": "The last witness notice of this standby mailbox is more than 7 days old; post the standby mailbox again with a fresh notice from the home hub."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "standby_witness_not_member",
+        "error": "The identity's witness is not a mailbox hub of the current roster; a standby mailbox is opened only for identities of roster hubs."
+      }
+    },
+    {
       "status": 429,
       "headers": {
         "Retry-After": "30"
@@ -319,6 +433,47 @@
       "body": {
         "reason": "strangers_busy",
         "error": "The recipient takes no more messages from senders who are not yet its contacts right now; send again after the seconds in Retry-After."
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "Retry-After": "30"
+      },
+      "body": {
+        "reason": "sub_limit",
+        "error": "This connection carries the most subscriptions it may; open another connection for the remaining identities."
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "reason": "token_invalid",
+        "error": "The admission token does not verify; request a new token and redeem that one."
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "reason": "token_kid",
+        "error": "The token key is not one this hub takes now; fetch the hub record again and use the key it lists for the current week."
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "Retry-After": "30"
+      },
+      "body": {
+        "reason": "token_quota",
+        "error": "This identity has received the most admission tokens it may this week at this hub; request again after the seconds in retry_after."
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "reason": "token_spent",
+        "error": "This admission token was redeemed before; request a new token."
       }
     },
     {
@@ -368,7 +523,7 @@
       "status": 400,
       "body": {
         "reason": "wire_too_new",
-        "error": "This hub speaks hub wire 3, older than the caller's; ask the hub's operator to upgrade the hub, or use another hub."
+        "error": "This hub speaks hub wires 3 and 4, older than the caller's; ask the hub's operator to upgrade the hub, or use another hub."
       }
     },
     {

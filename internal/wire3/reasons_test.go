@@ -37,8 +37,8 @@ func TestReasonTableIsTheRegistry(t *testing.T) {
 			t.Errorf("table code %s is not a registered hub reason", code)
 		}
 	}
-	if reg.HubAPI.Wire != Version {
-		t.Errorf("registry hub wire %d, this package speaks %d", reg.HubAPI.Wire, Version)
+	if reg.HubAPI.Wire != Newest {
+		t.Errorf("registry hub wire %d, this package speaks %d", reg.HubAPI.Wire, Newest)
 	}
 	for _, r := range reg.Reasons.Retired {
 		if Known(Reason(r.Code)) {

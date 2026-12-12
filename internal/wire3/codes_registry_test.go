@@ -52,11 +52,12 @@ func releaseAfter(a, b string) bool {
 }
 
 // newestAllowed is the newest version a register line may name: the version
-// constant, or the next patch while that release is being prepared (the
-// constant is raised only when the release is cut).
+// constant, or the next minor release while that release is being prepared
+// (the constant is raised only when the release is cut). The next patch is
+// older than the next minor, so it is allowed too.
 func newestAllowed() string {
 	n, _ := releaseNum(version.V)
-	return fmt.Sprintf("%d.%d.%d", n[0], n[1], n[2]+1)
+	return fmt.Sprintf("%d.%d.0", n[0], n[1]+1)
 }
 
 func readCodeRegister(t *testing.T) []codeLine {

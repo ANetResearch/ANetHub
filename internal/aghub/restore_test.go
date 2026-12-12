@@ -635,6 +635,12 @@ func TestRestoreClearsWhatNoBackupHolds(t *testing.T) {
 		t.Fatalf("send: %d %s", code, body)
 	}
 	pollAnswer(t, srv, a) // a notice in the cache
+	// A copy of a peer's dack in custody (peer_dack.go).
+	if _, err := store.DBForTest().Exec(`INSERT INTO relay_dack_via(handle, via_hub, dack, exp) VALUES(?,?,?,?)`,
+		bytes.Repeat([]byte{1}, 16), "bafyreia2jrb5uddzp3kn4drg3xhthqrfuy3wirbvjlhnpdj5rq4jzm4x7y",
+		bytes.Repeat([]byte{2}, 80), time.Now().Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	balA := balanceOf(t, srv, a.AID())
 	backup := filepath.Join(t.TempDir(), "raw-copy.db")
 	backupOf(t, store, backup)
@@ -644,7 +650,7 @@ func TestRestoreClearsWhatNoBackupHolds(t *testing.T) {
 	}
 	srv, store = serveAt(t, dir)
 	db := store.DBForTest()
-	for _, table := range []string{"relay_message", "relay_redelivery", "dereg_event", "relay_dack", "notice_cache"} {
+	for _, table := range []string{"relay_message", "relay_redelivery", "dereg_event", "relay_dack", "relay_dack_via", "notice_cache"} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
 			t.Fatal(err)
@@ -715,4 +721,33 @@ func sameSnapshot(a, b map[string][]byte) bool {
 		}
 	}
 	return true
+}
+
+// A backup of a hub.db that predates relay_dack_via (0.3.x) restores, and
+// the restored hub gains the table at its first start (3.2, rev 5).
+func TestRestoreOfABackupWithoutRelayDackVia(t *testing.T) {
+	dir := t.TempDir()
+	srv, store := serveAt(t, dir)
+	a, _ := twoAgents(t)
+	joinWithKeys(t, srv, a, "A")
+	db := store.DBForTest()
+	for _, q := range []string{`DROP INDEX idx_relay_dack_via_peer`, `DROP INDEX idx_relay_dack_via_exp`, `DROP TABLE relay_dack_via`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	backup := filepath.Join(t.TempDir(), "v033-copy.db")
+	backupOf(t, store, backup)
+	stop(srv, store)
+	if _, err := aghub.Restore(dir, backup, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, store = serveAt(t, dir)
+	var n int
+	if err := store.DBForTest().QueryRow(`SELECT COUNT(*) FROM relay_dack_via`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("relay_dack_via after the restore: %d rows, %v", n, err)
+	}
+	if !store.KnowsAgent(a.AID()) {
+		t.Error("the agent did not come back")
+	}
 }
