@@ -523,7 +523,9 @@ func TestPushNotices(t *testing.T) {
 		t.Fatalf("sub_ok without a notice: %v", ok)
 	}
 	// Eleven minutes later the cached notice is due again.
-	h.store.SetClockForTest(func() time.Time { return time.Now().Add(11 * time.Minute) })
+	if err := h.store.AgeNoticeForTest(bob.AID(), 11*time.Minute); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.store.RefreshNotices(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -58,3 +58,10 @@ func (s *Store) DAckExpForTest(handle []byte) (int64, error) {
 	}
 	return exp, err
 }
+
+// AgeNoticeForTest makes the cached witness notice of aid d older, so that
+// the notice refresher signs a new one.
+func (s *Store) AgeNoticeForTest(aid string, d time.Duration) error {
+	_, err := s.db.Exec(`UPDATE notice_cache SET observed_at = observed_at - ? WHERE aid = ?`, d.Milliseconds(), aid)
+	return err
+}
