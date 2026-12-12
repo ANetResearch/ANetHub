@@ -5,11 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
-
+	"github.com/ANetResearch/ANetCore/identity"
 	"github.com/ANetResearch/ANetCore/seal"
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
@@ -123,4 +123,56 @@ func TestPushSubDeadline(t *testing.T) {
 	}
 }
 
-var _ = websocket.StatusNormalClosure
+// hello states the roster seq the roster seam gives (package of the
+// roster); 0 without a roster.
+func TestPushHelloRosterSeq(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	h.s.SetRosterSeq(func() uint64 { return 7 })
+	if p := h.dialPush(t); p.hello.num("roster_seq") != 7 {
+		t.Fatalf("hello %v", p.hello)
+	}
+}
+
+// A standby mailbox (3.3.6) is subscribed with the key history its row
+// holds, also when its notice is stale; the sub writes nothing of it (N-4),
+// and the AID has no notice from this hub: notice_error not_witness when
+// asked.
+func TestPushStandbyMailbox(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	standby, err := aghub.NewAgentForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kel, err := identity.MarshalKEL(standby.KEL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lookups atomic.Int32
+	h.s.SetStandbyMailboxes(func(aid string) ([]byte, bool, error) {
+		lookups.Add(1)
+		if aid != standby.AID() {
+			return nil, false, nil
+		}
+		return kel, true, nil
+	})
+	p := h.dialPush(t)
+	ok := p.subscribe(standby, 0)
+	if ok.str("notice") != "" || ok.num("pending") != 0 {
+		t.Fatalf("sub_ok of a standby AID %v", ok)
+	}
+	p.send(map[string]any{"t": "notice_req", "aid": standby.AID()})
+	if n := p.expect("notice"); n.str("notice_error") != "not_witness" || n.str("notice") != "" {
+		t.Fatalf("notice of a standby AID %v", n)
+	}
+	if l, err := h.store.LivenessOf(standby.AID()); err == nil && l.LastSeen != "" {
+		t.Fatalf("the sub of a standby AID wrote a liveness %+v", l)
+	}
+	stranger, err := aghub.NewAgentForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.subRefused(p.subFrame(stranger, subSpec{}), "unknown_aid")
+	if n := lookups.Load(); n != 2 {
+		t.Fatalf("%d standby lookups, want 2", n)
+	}
+}

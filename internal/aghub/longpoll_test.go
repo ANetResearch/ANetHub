@@ -45,12 +45,17 @@ func messagesOf(t *testing.T, b []byte) []int64 {
 func TestLongPollHoldsUntilMail(t *testing.T) {
 	h := newPushHub(t, fastChannels)
 	bob := h.agent(t, "bob")
-	var q aghub.Queued
+	queued := make(chan aghub.Queued, 1)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		q = h.queue(t, bob, uniqueCT(16))
+		q, err := h.store.QueueEnvelope(bob.AID(), testEnvelope(t, bob.AID(), uniqueCT(16)))
+		if err != nil {
+			t.Error(err)
+		}
+		queued <- q
 	}()
 	code, b, wire, took := longPoll(t, h, bob, "4", map[string]any{"wait_ms": 10_000})
+	q := <-queued
 	if code != 200 || wire != "4" {
 		t.Fatalf("%d %s wire %q", code, b, wire)
 	}
@@ -101,7 +106,9 @@ func TestLongPollPreemption(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		h.queue(t, bob, uniqueCT(16))
+		if _, err := h.store.QueueEnvelope(bob.AID(), testEnvelope(t, bob.AID(), uniqueCT(16))); err != nil {
+			t.Error(err)
+		}
 	}()
 	_, b, _, _ := longPoll(t, h, bob, "4", map[string]any{"wait_ms": 20_000})
 	wg.Wait()
