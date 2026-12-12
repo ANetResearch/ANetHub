@@ -732,6 +732,9 @@ var relayTables = []string{
 	   size INTEGER NOT NULL,
 	   created_at INTEGER NOT NULL,
 	   exp INTEGER,
+	   -- schema 4 (schema4.go): the forwarding hub's AID, NULL for a local
+	   -- send; a migrated 0.3.x database has it after payload instead.
+	   src_hub TEXT NULL,
 	   payload BLOB NOT NULL,
 	   UNIQUE(to_aid, env_digest)
 	 )`,

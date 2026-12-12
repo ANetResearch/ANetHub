@@ -227,8 +227,9 @@ func (s *Store) runKELHooks(aid string) {
 }
 
 // Open opens the Hub store at dir (SQLite at dir/hub.db), creating it when
-// there is none. A hub.db that this release did not write is refused, not
-// converted (core CORE-V4): one an earlier anet-hub wrote is ErrHubDataV02,
+// there is none and migrating a 0.3.x one to schema 4 (schema4.go). Any
+// other hub.db is refused, not converted (core CORE-V4): one an earlier
+// anet-hub wrote is ErrHubDataV02,
 // one a newer anet-hub wrote is ErrHubDataTooNew, and in both cases the file
 // is left exactly as it was (CheckData).
 func Open(dir string) (*Store, error) {
@@ -312,14 +313,15 @@ const dataFile = "hub.db"
 // dbIdleConns is how many idle connections the pool keeps (Open).
 const dbIdleConns = 32
 
-// SchemaVersion is the PRAGMA user_version of a 0.3.0 hub.db (core CORE-V4).
-// A new database gets it together with its whole schema, in one transaction
-// (createSchema).
-const SchemaVersion = 3
+// SchemaVersion is the PRAGMA user_version of a 0.4.0 hub.db (schema 4,
+// schema4.go). A new database gets it together with its whole schema, in one
+// transaction (createSchema); a 0.3.x one (user_version 3) is migrated to it
+// in one transaction at open (migrateSchema4).
+const SchemaVersion = 4
 
 // ErrHubDataV02 is a hub.db an earlier anet-hub wrote: its user_version is
-// below SchemaVersion, or it has tables and no version at all. 0.3.0 does not
-// convert one (core CORE-V4); anet-hub says hub_identity_v02.
+// below 3, or it has tables and no version at all. Neither 0.3 nor 0.4
+// converts one (core CORE-V4); anet-hub says hub_identity_v02.
 var ErrHubDataV02 = errors.New("hub: hub.db was written by anet-hub 0.2 or earlier, and 0.3.0 does not migrate it")
 
 // ErrHubDataTooNew is a hub.db a newer anet-hub wrote: its user_version is
@@ -329,7 +331,8 @@ var ErrHubDataTooNew = errors.New("hub: hub.db was written by a newer anet-hub t
 
 // CheckData says whether this release can open the hub.db in dir, and writes
 // nothing: nil when there is none yet, when the file holds no schema (a
-// creation that never committed) and for a 0.3.0 database; an error wrapping
+// creation that never committed), for a 0.4.0 database and for a 0.3.x one,
+// which Open migrates (schema4.go); an error wrapping
 // ErrHubDataV02 or ErrHubDataTooNew otherwise. The file is read with SQLite's
 // immutable flag, which takes no lock and makes no -wal or -shm file, so a
 // directory the hub refuses stays exactly as it was.
@@ -372,12 +375,15 @@ func schemaState(q rowQuerier) (version, objects int, err error) {
 	return version, objects, err
 }
 
-// judgeSchema is nil for a 0.3.0 database and for a file with no schema yet;
-// ErrHubDataTooNew for a version above SchemaVersion; ErrHubDataV02 for
-// anything else (an earlier version, or tables without a version).
+// judgeSchema is nil for a 0.4.0 database, for a 0.3.x one (migrated at
+// open) and for a file with no schema yet; ErrHubDataTooNew for a version
+// above SchemaVersion; ErrHubDataV02 for anything else (an earlier version,
+// or tables without a version).
 func judgeSchema(version, objects int) error {
 	switch {
 	case version == SchemaVersion, version == 0 && objects == 0:
+		return nil
+	case version == schemaVersionMigratable && objects > 0:
 		return nil
 	case version > SchemaVersion:
 		return fmt.Errorf("%w (user_version %d, this release writes %d)", ErrHubDataTooNew, version, SchemaVersion)
@@ -385,10 +391,11 @@ func judgeSchema(version, objects int) error {
 	return fmt.Errorf("%w (user_version %d, not %d)", ErrHubDataV02, version, SchemaVersion)
 }
 
-// schema is the 0.3.0 hub.db, one part per file that owns the tables, in the
+// schema is the 0.4.0 hub.db, one part per file that owns the tables, in the
 // order createSchema runs them. A table or a column a later change needs goes
-// into its CREATE statement here; nothing alters an existing database (core
-// CORE-V4), so there is no ALTER TABLE, no rebuild and no backfill.
+// into its CREATE statement here; the one step that alters an existing
+// database is the schema-4 migration of a 0.3.x hub.db (schema4.go), and
+// there is no rebuild and no backfill.
 var schema = [][]string{
 	coreSchema(),
 	reviewSchema(),
@@ -402,12 +409,14 @@ var schema = [][]string{
 	noticeSchema(),
 	restoreSchema(),
 	firstVerifySchema(),
+	schema4(),
 }
 
 // createSchema gives a file with no schema the whole of schema and
 // user_version SchemaVersion, in one transaction: a database is complete or
 // empty, so a creation cut short cannot leave a file the next start would
-// take for an earlier release's. A 0.3.0 database is left as it is.
+// take for an earlier release's. A 0.4.0 database is left as it is; a 0.3.x
+// one is migrated in the same kind of transaction (migrateSchema4).
 func (s *Store) createSchema() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -427,6 +436,15 @@ func (s *Store) createSchema() error {
 	// the same and nothing in it is converted.
 	if err := judgeSchema(version, objects); err != nil {
 		return err
+	}
+	if version == schemaVersionMigratable {
+		if err := migrateSchema4(tx); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("hub: commit the schema-4 migration: %w", err)
+		}
+		return nil
 	}
 	for _, part := range schema {
 		for _, q := range part {

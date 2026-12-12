@@ -566,7 +566,7 @@ func TestRestoreRefusesWhatIsNotABackup(t *testing.T) {
 	setUserVersion(t, tooNew, aghub.SchemaVersion+1)
 	old := filepath.Join(src, "v02.db")
 	copyFile(t, good, old)
-	setUserVersion(t, old, aghub.SchemaVersion-1)
+	setUserVersion(t, old, aghub.SchemaVersion-2)
 
 	before := snapshotDir(t, dir)
 	check := func(name, path string, want error) {

@@ -84,7 +84,9 @@ func checkSchema(db *sql.DB) error {
 		return fmt.Errorf("admin: hub db: %w", err)
 	}
 	switch {
-	case version == aghub.SchemaVersion:
+	// A 0.3.x hub.db (user_version 3) is read as it is: everything the admin plane reads is in both
+	// schemas, and anet-hub 0.4.0 migrates it at its next start (aghub schema4.go), never the admin.
+	case version == aghub.SchemaVersion, version == aghub.SchemaVersion-1 && objects > 0:
 		return nil
 	case version == 0 && objects == 0:
 		return ErrNoHubData

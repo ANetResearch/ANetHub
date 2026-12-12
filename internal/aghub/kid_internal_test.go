@@ -417,7 +417,9 @@ func TestRelaySchemaHasNoKid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"cap_id", "class", "created_at", "env_digest", "exp", "id", "payload", "rid", "size", "to_aid"}
+	// src_hub (schema 4, connectivity v2 3.4.6) names the forwarding hub,
+	// never a sender or a key.
+	want := []string{"cap_id", "class", "created_at", "env_digest", "exp", "id", "payload", "rid", "size", "src_hub", "to_aid"}
 	if len(cols) != len(want) {
 		t.Errorf("relay_message has the columns %v, want exactly %v", cols, want)
 	}

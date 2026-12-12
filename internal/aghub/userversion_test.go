@@ -19,12 +19,13 @@ import (
 	"github.com/ANetResearch/ANetHub/internal/aghub"
 )
 
-// hub.db is 0.3.0 data or it is refused (core CORE-V4): a new database is
-// created with its whole schema and PRAGMA user_version = 3 in one
-// transaction; one at version 3 opens as it is; one an earlier anet-hub
-// wrote (a lower version, or tables without one) is ErrHubDataV02 and one a
-// newer anet-hub wrote is ErrHubDataTooNew. A refused directory is left
-// byte for byte as it was.
+// hub.db is 0.4.0 data, 0.3.x data to migrate, or it is refused (core
+// CORE-V4): a new database is created with its whole schema and PRAGMA
+// user_version = 4 in one transaction; one at version 4 opens as it is; one
+// at version 3 is migrated to schema 4 (schema4_test.go); one an earlier
+// anet-hub wrote (a lower version, or tables without one) is ErrHubDataV02
+// and one a newer anet-hub wrote is ErrHubDataTooNew. A refused directory is
+// left byte for byte as it was.
 
 // dirSnapshot is every file in dir with its size and hash, for "nothing
 // was written here".
@@ -77,22 +78,24 @@ func userVersion(t *testing.T, db *sql.DB) int {
 const v02AgentTable = `CREATE TABLE agent (aid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
 	caps TEXT NOT NULL DEFAULT '[]', pricing TEXT NOT NULL DEFAULT '', kel BLOB NOT NULL, registered_at TEXT NOT NULL)`
 
-func TestANewHubDBIsVersion3WithItsWholeSchema(t *testing.T) {
+func TestANewHubDBIsVersion4WithItsWholeSchema(t *testing.T) {
 	dir := t.TempDir()
 	s, err := aghub.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db := s.DBForTest()
-	if v := userVersion(t, db); v != aghub.SchemaVersion || aghub.SchemaVersion != 3 {
-		t.Errorf("a new hub.db has user_version %d, want 3", v)
+	if v := userVersion(t, db); v != aghub.SchemaVersion || aghub.SchemaVersion != 4 {
+		t.Errorf("a new hub.db has user_version %d, want 4", v)
 	}
 	for _, table := range []string{"agent", "agent_cap", "credit_balance", "credit_entry", "credit_settled",
 		"settle_guard", "credit_cleared", "credit_redemption", "hub_due", "hub_owed", "hub_cleared", "hub_meta", "departed_kel",
 		"agent_keys", "agent_a2a_card", "agent_skill", "agent_tag", "a2a_card_withdrawal", "fed_a2a_card",
 		"a2a_fed_seq", "admitted", "admission_window", "dereg_event", "relay_message", "relay_redelivery", "relay_dack",
 		"cap_revocation", "quota_override", "review", "review_blob", "fed_review", "head_attestation",
-		"supply_totals", "supply_chain", "liab_leaf", "liab_meta"} {
+		"supply_totals", "supply_chain", "liab_leaf", "liab_meta", "relay_dack_via", "mailbox_standby", "peer_admit",
+		"peer_token_issued", "peer_token_spent", "peer_token_pub", "peer_ban", "peer_ban_report", "peer_admit_outq",
+		"peer_token_ban"} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&n); err != nil || n != 1 {
 			t.Errorf("table %s: %d (%v)", table, n, err)
@@ -123,7 +126,7 @@ func TestANewHubDBIsVersion3WithItsWholeSchema(t *testing.T) {
 	}
 	s.Close()
 	if err := aghub.CheckData(dir); err != nil {
-		t.Fatalf("CheckData on a 0.3.0 hub.db: %v", err)
+		t.Fatalf("CheckData on a 0.4.0 hub.db: %v", err)
 	}
 	s2, err := aghub.Open(dir)
 	if err != nil {
@@ -146,7 +149,7 @@ func TestAnEmptyHubDBFileIsCreatedInto(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s.DBForTest()); v != 3 {
+	if v := userVersion(t, s.DBForTest()); v != 4 {
 		t.Errorf("user_version %d", v)
 	}
 }
@@ -165,8 +168,10 @@ func TestHubDataOfAnotherReleaseIsRefusedUntouched(t *testing.T) {
 		{"version 1", 1, []string{v02AgentTable}, aghub.ErrHubDataV02},
 		{"version 2", 2, []string{v02AgentTable}, aghub.ErrHubDataV02},
 		{"version 2, no tables", 2, nil, aghub.ErrHubDataV02},
-		{"version 4", 4, []string{`CREATE TABLE agent (aid TEXT PRIMARY KEY, future BLOB)`}, aghub.ErrHubDataTooNew},
-		{"version 4, no tables", 4, nil, aghub.ErrHubDataTooNew},
+		// Version 3 without its tables is no 0.3.x hub.db to migrate.
+		{"version 3, no tables", 3, nil, aghub.ErrHubDataV02},
+		{"version 5", 5, []string{`CREATE TABLE agent (aid TEXT PRIMARY KEY, future BLOB)`}, aghub.ErrHubDataTooNew},
+		{"version 5, no tables", 5, nil, aghub.ErrHubDataTooNew},
 		{"version 1000", 1000, []string{v02AgentTable}, aghub.ErrHubDataTooNew},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -209,7 +214,7 @@ func TestADatabaseKnownOnlyThroughItsLogIsRefused(t *testing.T) {
 		want    error
 	}{
 		{"0.2 tables", false, []string{v02AgentTable}, 0, aghub.ErrHubDataV02},
-		{"a newer version", true, []string{`PRAGMA user_version = 4`}, 4, aghub.ErrHubDataTooNew},
+		{"a newer version", true, []string{`PRAGMA user_version = 5`}, 5, aghub.ErrHubDataTooNew},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -298,12 +303,12 @@ func TestThePoolKeepsItsConnections(t *testing.T) {
 	}
 }
 
-// No migration is left in the hub (core CORE-V4): no ALTER TABLE in the
-// non-test code, and no function of hub.db's code that converts another
-// release's data by name.
+// No migration is left in the hub (core CORE-V4) but the schema-4 one: no
+// ALTER TABLE in the non-test code, and no function of hub.db's code that
+// converts another release's data by name, outside schema4.go.
 func TestNoHubMigrationStatements(t *testing.T) {
 	root := hubModuleRoot(t)
-	allowed := map[string]bool{}
+	allowed := map[string]bool{filepath.Join("internal", "aghub", "schema4.go"): true}
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
