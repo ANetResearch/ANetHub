@@ -574,7 +574,7 @@ func (w *admitWorker) failed() {
 	}
 	switch {
 	case w.backoff == 0:
-		w.backoff = time.Second
+		w.backoff = min(time.Second, w.p.retryMax)
 	case w.backoff < w.p.retryMax:
 		w.backoff = min(2*w.backoff, w.p.retryMax)
 	}
