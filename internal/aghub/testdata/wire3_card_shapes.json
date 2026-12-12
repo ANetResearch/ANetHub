@@ -1,0 +1,386 @@
+[
+  {
+    "request": "GET /hub/identity",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Origin",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "aid": "string",
+      "dir_max_bits": "integer",
+      "kel": "string",
+      "wire": "integer"
+    },
+    "values": {
+      "wire": 3
+    }
+  },
+  {
+    "request": "POST /register",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "aid": "string",
+      "card_status": "string",
+      "key_state_notice": "string",
+      "keys_status": "string",
+      "revocations": "integer",
+      "status": "string"
+    },
+    "values": {
+      "card_status": "absent",
+      "keys_status": "absent",
+      "status": "registered"
+    }
+  },
+  {
+    "request": "GET /agents/{aid}/keys",
+    "status": 404,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "error": "string",
+      "reason": "string"
+    },
+    "values": {
+      "error": "This agent is registered here but has published no encryption key set yet; ask again once its anet daemon is running.",
+      "reason": "not_found"
+    }
+  },
+  {
+    "request": "POST /agents/{aid}/keys",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "aid": "string",
+      "keys_status": "string"
+    },
+    "values": {
+      "keys_status": "ok"
+    }
+  },
+  {
+    "request": "POST /register",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "aid": "string",
+      "card_status": "string",
+      "key_state_notice": "string",
+      "keys_status": "string",
+      "revocations": "integer",
+      "status": "string"
+    },
+    "values": {
+      "card_status": "absent",
+      "keys_status": "absent",
+      "status": "registered"
+    }
+  },
+  {
+    "request": "GET /agents/{aid}/keys",
+    "status": 404,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "error": "string",
+      "reason": "string"
+    },
+    "values": {
+      "error": "This agent is registered here but has published no encryption key set yet; ask again once its anet daemon is running.",
+      "reason": "not_found"
+    }
+  },
+  {
+    "request": "POST /agents/{aid}/keys",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "aid": "string",
+      "keys_status": "string"
+    },
+    "values": {
+      "keys_status": "ok"
+    }
+  },
+  {
+    "request": "POST /directory:bucket",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "entries": [
+        {
+          "box": "string",
+          "h": "string"
+        }
+      ],
+      "max_bits": "integer"
+    }
+  },
+  {
+    "request": "POST /relay/session",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "ct": "string",
+      "enc": "string",
+      "exp": "integer",
+      "sid": "string"
+    }
+  },
+  {
+    "request": "POST /relay/send",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "recipient_quiet": "bool",
+      "rid": "string",
+      "status": "string"
+    },
+    "values": {
+      "recipient_quiet": false,
+      "status": "queued"
+    }
+  },
+  {
+    "request": "POST /relay/poll",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "key_state_notice": "string",
+      "messages": [
+        {
+          "accepted_at": "integer",
+          "envelope": "string",
+          "id": "integer"
+        }
+      ],
+      "more": "bool"
+    }
+  },
+  {
+    "request": "POST /relay/ack",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "acked": "integer",
+      "stored": "integer"
+    },
+    "values": {
+      "acked": 1,
+      "stored": 0
+    }
+  },
+  {
+    "request": "POST /relay/status",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "items": [
+        {
+          "state": "string"
+        }
+      ]
+    }
+  },
+  {
+    "request": "POST /relay/poll",
+    "status": 400,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "error": "string",
+      "reason": "string"
+    },
+    "values": {
+      "error": "The request body has the member \"wait_ms\", which this route does not take; remove it and send again.",
+      "reason": "bad_request"
+    }
+  },
+  {
+    "request": "POST /relay/poll",
+    "status": 401,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "error": "string",
+      "reason": "string"
+    },
+    "values": {
+      "error": "Signature does not verify for action \"poll\": INVALID_SIGNATURE: signature does not verify under key at key_state_seq.",
+      "reason": "unauthorized"
+    }
+  },
+  {
+    "request": "POST /relay/status",
+    "status": 400,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "error": "string",
+      "reason": "string"
+    },
+    "values": {
+      "error": "A status check takes 1 to 64 items with 16-byte rid and handle, all for one hub.",
+      "reason": "bad_status_query"
+    }
+  },
+  {
+    "request": "POST /directory:bucket",
+    "status": 400,
+    "headers": [
+      "Access-Control-Allow-Headers",
+      "Access-Control-Allow-Methods",
+      "Access-Control-Allow-Origin",
+      "Access-Control-Expose-Headers",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "error": "string",
+      "reason": "string"
+    },
+    "values": {
+      "error": "The member \"prefix\" must be the first ceil(bits/8) bytes of a directory hash with the bits past bits set to zero; send that prefix and send again.",
+      "reason": "bad_request"
+    }
+  },
+  {
+    "request": "GET /hub/identity",
+    "status": 200,
+    "headers": [
+      "Access-Control-Allow-Origin",
+      "Content-Type",
+      "X-Anet-Wire"
+    ],
+    "wire": "3",
+    "body": {
+      "aid": "string",
+      "dir_max_bits": "integer",
+      "kel": "string",
+      "wire": "integer"
+    },
+    "values": {
+      "wire": 3
+    }
+  }
+]
