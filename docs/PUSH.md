@@ -113,6 +113,11 @@ A sender's anonymous side opens one watch per row instead of polling `POST /rela
   through its federation event channel that the row left its mailbox. A `via_hub` that is not a delivery
   peer of this hub is answered `unknown`. If the first ask at the peer fails, the hub closes the watch with
   4503 without a status, and the node checks the row with `POST /relay/status`.
+- The peer answers `/fed/v3/relay-status` as before and cuts its own stored confirmation when asked. The
+  hub answering the watch therefore keeps the confirmation the peer gave it (handle, confirmation and
+  expiry only) for seven days, until `got` cuts it to ten minutes. A later `POST /relay/status` with the
+  same `via_hub`, or a new watch of the row, is answered from it when the peer no longer holds the
+  confirmation; `/relay/status` then cuts it to ten minutes.
 - Frames are limited to 64 KiB in each direction.
 
 ## Long poll: `POST /relay/poll` with `wait_ms`

@@ -361,3 +361,90 @@ func TestWatchPeerDownAndFrameLimit(t *testing.T) {
 	w.send([]byte(`{"t":"watch","items":[],"x":"` + strings.Repeat("a", 64<<10) + `"}`))
 	w.closedWith(1009)
 }
+
+// SR-16 for a row queued at a peer hub (review M-3): the peer cuts its dack
+// when this hub asks, so this hub keeps the dack it was given until got. A
+// status frame lost with the connection is recovered by /relay/status (and
+// by a new watch) after the peer's copy is gone; got, or the fetch by
+// /relay/status, cuts the kept dack to 10 minutes.
+func TestWatchViaHubKeepsTheDAckUntilGot(t *testing.T) {
+	peer := newPushHubAs(t, newHubIdentity(t), fastChannels)
+	h := newPushHub(t, fastChannels)
+	h.s.SetFederation(&fakeFed{peer: peer.aid, store: peer.store})
+	bob := peer.agent(t, "bob")
+	fetched := func() int64 { return time.Now().Add(aghub.DAckFetchedTTL + time.Minute).UnixMilli() }
+	done := func(t *testing.T) (aghub.Queued, []byte, []byte) {
+		q := peer.queue(t, bob, uniqueCT(8))
+		handle, dack := random(16), random(80)
+		if _, err := peer.store.StoreDAcks(bob.AID(), []aghub.AckItem{{ID: q.ID, Handle: handle, DAck: dack}}); err != nil {
+			t.Fatal(err)
+		}
+		return q, handle, dack
+	}
+	watch := func(t *testing.T, q aghub.Queued, handle []byte) *wsClient {
+		w := h.dialWatch(t)
+		w.send(map[string]any{"t": "watch", "via_hub": peer.aid,
+			"items": []map[string]any{{"rid": b64(q.RID), "handle": b64(handle)}}})
+		return w
+	}
+	status := func(t *testing.T, q aghub.Queued, handle []byte) aghub.RelayStatusResult {
+		b, _ := json.Marshal(aghub.RelayStatusRequest{Items: []aghub.RelayStatusItem{{RID: b64(q.RID), Handle: b64(handle), ViaHub: peer.aid}}})
+		req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/relay/status", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-ANet-Wire", "3")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out aghub.RelayStatusResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != 200 || len(out.Items) != 1 {
+			t.Fatalf("/relay/status: %d %v", resp.StatusCode, err)
+		}
+		return out.Items[0]
+	}
+
+	t.Run("status frame lost", func(t *testing.T) {
+		q, handle, dack := done(t)
+		w := watch(t, q, handle)
+		if st := w.expect("status"); st.items()[0].str("dack") != b64(dack) {
+			t.Fatalf("%v", st)
+		}
+		// The connection dies before the node processes the frame; the
+		// peer's dack was cut at the ask and is gone 10 minutes later.
+		w.ws.CloseNow()
+		if exp, _ := peer.store.DAckExpForTest(handle); exp == 0 || exp > fetched() {
+			t.Fatalf("the peer's dack expires at %d", exp)
+		}
+		if err := peer.store.ExpireDAckForTest(handle); err != nil {
+			t.Fatal(err)
+		}
+		if exp, _ := h.store.DAckExpForTest(handle); exp < time.Now().Add(aghub.DAckTTL-time.Hour).UnixMilli() {
+			t.Fatalf("the kept dack expires at %d", exp)
+		}
+		// A new watch of the row answers from the kept dack, and so does
+		// /relay/status, which then cuts it.
+		w = watch(t, q, handle)
+		if st := w.expect("status"); st.items()[0].str("state") != "done" || st.items()[0].str("dack") != b64(dack) {
+			t.Fatalf("a new watch: %v", st)
+		}
+		w.ws.CloseNow()
+		if r := status(t, q, handle); r.State != "done" || r.DAck != b64(dack) {
+			t.Fatalf("/relay/status: %+v", r)
+		}
+		if exp, _ := h.store.DAckExpForTest(handle); exp == 0 || exp > fetched() {
+			t.Fatalf("after the fetch the kept dack expires at %d", exp)
+		}
+	})
+
+	t.Run("got cuts", func(t *testing.T) {
+		q, handle, _ := done(t)
+		w := watch(t, q, handle)
+		w.expect("status")
+		w.send(map[string]any{"t": "got", "rids": []string{b64(q.RID)}})
+		w.closedWith(4000)
+		if exp, _ := h.store.DAckExpForTest(handle); exp == 0 || exp > fetched() {
+			t.Fatalf("after got the kept dack expires at %d", exp)
+		}
+	})
+}

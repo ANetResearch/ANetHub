@@ -361,8 +361,9 @@ func statusItemOf(it *watchItem) statusFrameItem {
 }
 
 // states is the answer for items: this hub's mailbox and confirmations
-// without the cut, the peer's by /fed/v3/relay-status, or unknown for a
-// hub this one does not deliver to.
+// without the cut, the peer's by /fed/v3/relay-status completed by the
+// dacks this hub keeps for it (peer_dack.go), or unknown for a hub this one
+// does not deliver to.
 func (c *watchConn) states(items []*watchItem) ([]StatusResult, error) {
 	q := make([]StatusItem, len(items))
 	for i, it := range items {
@@ -381,6 +382,11 @@ func (c *watchConn) states(items []*watchItem) ([]StatusResult, error) {
 		if results == nil {
 			c.s.delivery.counters.statusPeerError.Add(1)
 			return nil, errors.New("hub: the peer hub did not answer")
+		}
+		// The peer cut its dack at this ask; the one it gave is kept here
+		// until got, before any status frame carries it (SR-16).
+		if err := c.s.store.holdPeerDAcks(q, results); err != nil {
+			return nil, err
 		}
 		return results, nil
 	}
@@ -428,7 +434,9 @@ func (c *watchConn) onGot(m wsMessage) error {
 				x.got = true
 				c.ch.counters.watchGot.Add(1)
 				c.s.delivery.counters.fetched.Add(1)
-				if c.via == "" {
+				// A row of this hub, or the dack a peer gave that
+				// this hub keeps until got (peer_dack.go).
+				if !c.unknown {
 					cut = append(cut, x.handle)
 				}
 			}

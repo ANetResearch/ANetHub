@@ -262,6 +262,8 @@ type StatusItem struct {
 type StatusResult struct {
 	State string
 	DAck  []byte
+	// kept: the dack is this hub's copy of a peer's answer (peer_dack.go).
+	kept bool
 }
 
 // RelayStatus answers a status check item by item (DLV §2.4.3, DLV-H-4):
@@ -592,6 +594,12 @@ func (s *Server) answerStatus(ctx context.Context, w http.ResponseWriter, items 
 		if results, wait = s.askPeerStatus(ctx, via, items); results == nil {
 			s.delivery.counters.statusPeerError.Add(1)
 			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonHomeUnreachable, RetryAfter: wait, Error: sentenceStatusHomeDown})
+			return
+		}
+		// A dack a watch kept here answers what the peer no longer
+		// holds, and is cut on done like the peer's (SR-16).
+		if err := s.store.fetchPeerDAcks(items, results); err != nil {
+			wire3.Internal(w, err)
 			return
 		}
 	default:

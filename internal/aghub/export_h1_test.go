@@ -80,3 +80,10 @@ func (s *Server) LiveChannelsForTest() int {
 	defer s.chans.liveMu.Unlock()
 	return len(s.chans.live)
 }
+
+// ExpireDAckForTest ends the stored confirmation of handle now, as its
+// expiry would.
+func (s *Store) ExpireDAckForTest(handle []byte) error {
+	_, err := s.db.Exec(`UPDATE relay_dack SET exp=1 WHERE handle=?`, handle)
+	return err
+}
