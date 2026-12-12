@@ -58,7 +58,7 @@ relaying hub's authority or AID, and the real hub refuses it.
 | Items per `mail` frame | 100 items or 1 MiB of inline bytes | `more: true` |
 | Envelope inline in `mail` | up to 262,144 bytes | Larger envelopes are announced without `env`; the node fetches them with `/relay/poll` |
 | `redo` per subscription | 1 per 10 seconds | `err` `rate_limited` |
-| `ack`, `defer`, `unsub` and `notice_req` frames per connection | 20 per second, burst 200 | `err` `rate_limited`, frame not processed; close 4429 after 100 such frames in a row |
+| `ack`, `defer`, `unsub` and `notice_req` frames per connection | 20 per second plus 5 per subscribed identity, at most 200 per second; burst 200 | `err` `rate_limited`, frame not processed; close 4429 after 100 such frames, counted until the bucket refills to half |
 | `notice_req` per subscription | 1 per minute | `err` `rate_limited` |
 | Frame sent by a node | 4 KiB before its first accepted `sub`, then 1 MiB | Close 1009 |
 

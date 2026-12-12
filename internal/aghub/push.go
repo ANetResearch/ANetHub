@@ -92,14 +92,20 @@ const (
 	// PushNoticeEvery is the longest between two notice frames of one
 	// subscription (3.1.5, SR-12).
 	PushNoticeEvery = 30 * time.Minute
-	// PushFramesPerSecond and PushFrameBurst bound the ack, defer, unsub
-	// and notice_req frames of one connection (a token bucket): each may
-	// cost a write transaction or a key-history replay, and one subscribed
-	// identity must not keep the store's single writer busy. A frame over
-	// the bucket is answered err rate_limited and not processed; after
-	// PushLimitedClose such frames, counted until the node lets the bucket
-	// refill to half, the connection is closed 4429.
+	// PushFramesPerSecond, PushFramesPerSub, PushFramesMax and
+	// PushFrameBurst bound the ack, defer, unsub and notice_req frames of
+	// one connection (a token bucket): each may cost a write transaction
+	// or a key-history replay, and one connection must not keep the
+	// store's single writer busy. The bucket refills at 20 frames a second
+	// plus 5 per subscribed identity, at most 200 (H1 re-check R-2), so a
+	// node that serves several busy identities on one connection is not
+	// pushed into reconnect cycles. A frame over the bucket is answered
+	// err rate_limited and not processed; after PushLimitedClose such
+	// frames, counted until the node lets the bucket refill to half, the
+	// connection is closed 4429.
 	PushFramesPerSecond = 20
+	PushFramesPerSub    = 5
+	PushFramesMax       = 200
 	PushFrameBurst      = 200
 	PushLimitedClose    = 100
 	// PushNoticeReqEvery is the most often notice_req is answered for one
@@ -741,9 +747,15 @@ func (c *pushConn) onMessage(m wsMessage) error {
 	return c.badFrame()
 }
 
+// pushFrameRate is the refill rate of the frame bucket of a connection
+// with subs subscribed identities, in frames per second.
+func pushFrameRate(subs int) float64 {
+	return min(float64(PushFramesPerSecond+PushFramesPerSub*subs), PushFramesMax)
+}
+
 // takeFrameToken takes one token of the connection's frame bucket.
 func (c *pushConn) takeFrameToken(now time.Time) bool {
-	c.frameTokens += now.Sub(c.frameTokensAt).Seconds() * PushFramesPerSecond
+	c.frameTokens += now.Sub(c.frameTokensAt).Seconds() * pushFrameRate(len(c.subs))
 	c.frameTokensAt = now
 	if c.frameTokens > PushFrameBurst {
 		c.frameTokens = PushFrameBurst
