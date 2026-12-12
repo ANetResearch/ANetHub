@@ -13,9 +13,8 @@ import (
 // input: no panic; a frame they accept has every required member, and
 // decoding its own encoding again accepts it again. They agree with the
 // registry's definition of the frames (wire/wsframe): a frame one accepts
-// the other accepts, except that an ack whose items are not valid is the
-// decoder's to refuse item by item (bad_ack_item, DLV-W-14) and the
-// registry's as a bad frame.
+// the other accepts (3.1.4, rev 5; an ack item with an id of 0 passes both
+// and is then refused bad_ack_item).
 func FuzzPushFrames(f *testing.F) {
 	reg, err := wire.Load()
 	if err != nil {
@@ -68,12 +67,12 @@ func FuzzPushFrames(f *testing.F) {
 			return
 		}
 		if err := decodeFrame(raw, v); err != nil {
-			if regErr == nil && typ != "ack" {
+			if regErr == nil {
 				t.Fatalf("%s: the registry takes it, the decoder refuses it: %v", raw, err)
 			}
 			return
 		}
-		if regErr != nil && typ != "ack" && !errors.Is(regErr, wsframe.ErrTooLarge) {
+		if regErr != nil && !errors.Is(regErr, wsframe.ErrTooLarge) {
 			t.Fatalf("%s: the decoder takes it, the registry refuses it: %v", raw, regErr)
 		}
 		again, err := json.Marshal(v)

@@ -162,7 +162,34 @@ func (f *ackFrame) check() error {
 	if err := validFrameAID(f.AID, "aid"); err != nil {
 		return err
 	}
-	return required(f.Items != nil, "items")
+	if err := required(f.Items != nil, "items"); err != nil {
+		return err
+	}
+	// What the frame schema expresses is strict decoding (3.1.4, rev 5):
+	// 1 to 1000 items, each with an id, handle and dack both or neither,
+	// handle 16 bytes and dack 80 bytes. The item checks beyond it (an id
+	// of 0) are bad_ack_item, item by item (decodeAckFrameItems).
+	if len(f.Items) < 1 || len(f.Items) > MaxAckItems {
+		return fmt.Errorf("%w: items holds 1 to %d items", errBadFrame, MaxAckItems)
+	}
+	for _, it := range f.Items {
+		if it.ID == nil || (it.Handle == nil) != (it.DAck == nil) {
+			return fmt.Errorf("%w: an item needs id, and handle and dack both or neither", errBadFrame)
+		}
+		if err := inRange(*it.ID, "id"); err != nil {
+			return err
+		}
+		if it.Handle == nil {
+			continue
+		}
+		if _, err := wire3.DecodeB64URLSize("handle", *it.Handle, seal.HandleLen); err != nil {
+			return fmt.Errorf("%w: handle", errBadFrame)
+		}
+		if _, err := wire3.DecodeB64URLSize("dack", *it.DAck, seal.DAckLen); err != nil {
+			return fmt.Errorf("%w: dack", errBadFrame)
+		}
+	}
+	return nil
 }
 
 // decodeAckFrameItems checks the items of an ack frame as decodeAckItems
@@ -211,9 +238,11 @@ func (f *deferFrame) check() error {
 	if len(f.IDs) < 1 || len(f.IDs) > MaxAckItems {
 		return fmt.Errorf("%w: ids holds 1 to %d ids", errBadFrame, MaxAckItems)
 	}
+	// An id of 0 passes the schema (ws_frames.push) and is ignored: no row
+	// with it is in flight.
 	for _, id := range f.IDs {
-		if id == 0 || id > maxFrameUint {
-			return fmt.Errorf("%w: an id is 1 to 2^53-1", errBadFrame)
+		if id > maxFrameUint {
+			return fmt.Errorf("%w: an id is at most 2^53-1", errBadFrame)
 		}
 	}
 	return nil

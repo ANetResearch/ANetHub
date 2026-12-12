@@ -84,7 +84,7 @@ func TestPushWatchLogNoIdentifiers(t *testing.T) {
 	p.send(map[string]any{"t": "ack", "ref": 1, "aid": bob.AID(), "items": []map[string]any{
 		{"id": q1.ID, "handle": b64(handle), "dack": b64(dack)}, {"id": q2.ID}}})
 	p.expect("acked")
-	p.send(map[string]any{"t": "ack", "ref": 2, "aid": bob.AID(), "items": []map[string]any{{"id": 1, "handle": "AAAA"}}})
+	p.send(map[string]any{"t": "ack", "ref": 2, "aid": bob.AID(), "items": []map[string]any{{"id": 0}}})
 	p.expect("err")
 	p.send(map[string]any{"t": "notice_req", "aid": stranger.AID()})
 	p.expect("err")

@@ -118,7 +118,7 @@ func TestPushFrameStrictness(t *testing.T) {
 		{"empty authority", `{"t":"sub","aid":"` + aid + `","seq":0,"ts":1,"authority":"","sig":"` + strings.Repeat("A", 86) + `","after":0}`},
 		{"long authority", `{"t":"sub","aid":"` + aid + `","seq":0,"ts":1,"authority":"` + strings.Repeat("a", 256) + `","sig":"` + strings.Repeat("A", 86) + `","after":0}`},
 		{"defer without ids", `{"t":"defer","aid":"` + aid + `","ids":[]}`},
-		{"defer id 0", `{"t":"defer","aid":"` + aid + `","ids":[0]}`},
+		{"defer id above 2^53-1", `{"t":"defer","aid":"` + aid + `","ids":[9007199254740992]}`},
 		{"ack without items", `{"t":"ack","ref":1,"aid":"` + aid + `"}`},
 		{"invalid UTF-8", "{\"t\":\"unsub\",\"aid\":\"\xff\"}"},
 	} {
@@ -149,8 +149,10 @@ func TestPushFrameStrictness(t *testing.T) {
 }
 
 // ack, defer, redo and notice_req for an AID the connection does not carry
-// are err not_subscribed; an invalid ack item refuses the whole frame with
-// its index and deletes nothing (DLV-W-14).
+// are err not_subscribed; an ack item that decodes but fails the item
+// checks (an id of 0) refuses the whole frame with err bad_ack_item and its
+// index, deletes nothing and keeps the connection (DLV-W-14); a schema
+// violation inside an item is bad_frame with close 4400 (3.1.4, rev 5).
 func TestPushNotSubscribedAndBadAckItem(t *testing.T) {
 	h := newPushHub(t, fastChannels)
 	bob, carol := h.agent(t, "bob"), h.agent(t, "carol")
@@ -170,17 +172,13 @@ func TestPushNotSubscribedAndBadAckItem(t *testing.T) {
 		}
 	}
 	p.send(map[string]any{"t": "ack", "ref": 9, "aid": bob.AID(), "items": []map[string]any{
-		{"id": q.ID}, {"id": q.ID, "handle": "AAAA"}}})
+		{"id": q.ID}, {"id": 0}}})
 	e := p.expect("err")
 	if e.str("reason") != "bad_ack_item" || e.num("item") != 1 || e.num("ref") != 9 {
 		t.Fatalf("bad item: %v", e)
 	}
 	if n, _ := h.store.RelayPending(bob.AID()); n != 1 {
 		t.Fatalf("a refused ack deleted %d rows", 1-n)
-	}
-	p.send(map[string]any{"t": "ack", "ref": 10, "aid": bob.AID(), "items": []map[string]any{}})
-	if e := p.expect("err"); e.str("reason") != "bad_ack_item" || e.num("item") != 0 {
-		t.Fatalf("an empty ack: %v", e)
 	}
 	p.send(map[string]any{"t": "notice_req", "aid": bob.AID()})
 	if n := p.expect("notice"); n.str("notice") == "" || n.str("aid") != bob.AID() {
@@ -190,6 +188,43 @@ func TestPushNotSubscribedAndBadAckItem(t *testing.T) {
 	p.send(map[string]any{"t": "notice_req", "aid": bob.AID()})
 	if e := p.expect("err"); e.str("reason") != "not_subscribed" {
 		t.Fatalf("after unsub: %v", e)
+	}
+	handle, dack := b64(random(16)), b64(random(80))
+	for name, items := range map[string][]map[string]any{
+		"no items":         {},
+		"a short handle":   {{"id": q.ID, "handle": "AAAA", "dack": dack}},
+		"a short dack":     {{"id": q.ID, "handle": handle, "dack": "AAAA"}},
+		"handle only":      {{"id": q.ID, "handle": handle}},
+		"no id":            {{"handle": handle, "dack": dack}},
+		"padded handle":    {{"id": q.ID, "handle": handle + "==", "dack": dack}},
+		"1001 items":       make([]map[string]any, 1001),
+		"id above 2^53-1":  {{"id": uint64(1) << 53}},
+		"an unknown field": {{"id": q.ID, "x": 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "1001 items" {
+				for i := range items {
+					items[i] = map[string]any{"id": i + 1}
+				}
+			}
+			c := h.dialPush(t)
+			c.subscribe(bob, 0)
+			c.send(map[string]any{"t": "ack", "ref": 1, "aid": bob.AID(), "items": items})
+			for {
+				f := c.read()
+				if f.str("t") == "mail" {
+					continue
+				}
+				if f.str("t") != "err" || f.str("reason") != "bad_frame" {
+					t.Fatalf("%v", f)
+				}
+				break
+			}
+			c.closedWith(4400)
+			if n, _ := h.store.RelayPending(bob.AID()); n != 1 {
+				t.Fatalf("a bad frame deleted a row")
+			}
+		})
 	}
 }
 
