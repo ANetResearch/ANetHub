@@ -1935,14 +1935,21 @@ func (s *Server) hRelayPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(msgs) == 0 && waiter != nil {
 		s.chans.counters.longpollWaiting.Add(1)
-		msgs, more, ok = s.holdPoll(r, waiter, a, req, time.Duration(*waitMS)*time.Millisecond)
+		var end holdEnd
+		var herr error
+		msgs, more, end, herr = s.holdPoll(r, waiter, a, req, time.Duration(*waitMS)*time.Millisecond)
 		s.chans.counters.longpollWaiting.Add(-1)
-		if !ok {
-			// The caller went away, or its key changed while it waited
-			// (answered with key_retired).
-			if cur, err := s.store.AgentKEL(a.AID); err == nil && !bytes.Equal(cur, a.KEL) {
-				writeAuthFailure(w, &authFailure{code: http.StatusUnauthorized, reason: wire3.ReasonKeyRetired})
-			}
+		switch end {
+		case holdCallerGone:
+			return
+		case holdKeyChanged:
+			writeAuthFailure(w, &authFailure{code: http.StatusUnauthorized, reason: wire3.ReasonKeyRetired})
+			return
+		case holdDeregistered:
+			writeAuthFailure(w, &authFailure{code: http.StatusUnauthorized, reason: wire3.ReasonUnauthorized})
+			return
+		case holdFailed:
+			wire3.Internal(w, errors.New("holding a long poll: "+redactAIDs(herr)))
 			return
 		}
 	}
@@ -1955,34 +1962,65 @@ func (s *Server) hRelayPoll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// holdEnd is how a held long poll ended.
+type holdEnd int
+
+const (
+	// holdAnswer: answer the page holdPoll returned (rows, or an empty
+	// page when the wait is over, a newer long poll of the AID took its
+	// place or the hub stops).
+	holdAnswer holdEnd = iota
+	// holdCallerGone: the request is gone; nothing is written.
+	holdCallerGone
+	// holdKeyChanged: the AID's key history changed while it waited
+	// (401 key_retired): a poll speaks for its AID only under the key it
+	// was signed with.
+	holdKeyChanged
+	// holdDeregistered: the AID was deregistered while it waited (401
+	// unauthorized), never an empty 200.
+	holdDeregistered
+	// holdFailed: the store failed (500 internal), never an empty page.
+	holdFailed
+)
+
 // holdPoll waits, for at most wait, for a row of a's mailbox above the
-// request's cursor, and returns the page then read, or the empty page when
-// wait is over, a newer long poll of the AID took its place, or the hub
-// stops. ok is false when the caller went away, or when a's key history
-// changed while it waited: a poll speaks for its AID only under the key it
-// was signed with.
-func (s *Server) holdPoll(r *http.Request, waiter *pollWaiter, a authed, req RelayPollRequest, wait time.Duration) ([]RelayMessage, bool, bool) {
+// cursor. It ends when a row is committed, the wait is over, a newer long
+// poll of the AID took its place, the hub stops, the caller goes away, or a
+// key event or a deregistration of the AID ended it; except for a caller
+// that went away, the AID's registration and key history are read again
+// before the answer.
+func (s *Server) holdPoll(r *http.Request, waiter *pollWaiter, a authed, req RelayPollRequest, wait time.Duration) ([]RelayMessage, bool, holdEnd, error) {
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	for {
+		mail := false
 		select {
 		case <-waiter.mail:
-			cur, err := s.store.AgentKEL(a.AID)
-			if err != nil || !bytes.Equal(cur, a.KEL) {
-				return nil, false, false
-			}
-			msgs, more, err := s.store.RelayPoll(a.AID, req.AfterID, req.Limit, s.limits.PollBudget)
-			if err != nil || len(msgs) > 0 {
-				return msgs, more, true
-			}
+			mail = true
 		case <-waiter.preempted:
-			return nil, false, true
 		case <-t.C:
-			return nil, false, true
 		case <-s.chans.ctx.Done():
-			return nil, false, true
 		case <-r.Context().Done():
-			return nil, false, false
+			return nil, false, holdCallerGone, nil
+		}
+		cur, err := s.store.AgentKEL(a.AID)
+		switch {
+		case err != nil && !s.store.KnowsAgent(a.AID):
+			return nil, false, holdDeregistered, nil
+		case err != nil:
+			return nil, false, holdFailed, err
+		case !bytes.Equal(cur, a.KEL):
+			return nil, false, holdKeyChanged, nil
+		}
+		if !mail {
+			return nil, false, holdAnswer, nil
+		}
+		msgs, more, err := s.store.RelayPoll(a.AID, req.AfterID, req.Limit, s.limits.PollBudget)
+		if err != nil {
+			return nil, false, holdFailed, err
+		}
+		if len(msgs) > 0 {
+			return msgs, more, holdAnswer, nil
 		}
 	}
 }

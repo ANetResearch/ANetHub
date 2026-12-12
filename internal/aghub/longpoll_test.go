@@ -2,13 +2,16 @@ package aghub_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/ANetResearch/ANetCore/identity"
+	"github.com/ANetResearch/ANetCore/identity/identitytest"
 	"github.com/ANetResearch/ANetCore/relayauth"
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
@@ -167,5 +170,64 @@ func TestLongPollLiveness(t *testing.T) {
 	longPoll(t, h, bob, "4", map[string]any{})
 	if l, _ := h.store.LivenessOf(bob.AID()); l.Quiet {
 		t.Fatalf("a short poll did not write the liveness: %+v", l)
+	}
+}
+
+// A held long poll ended by a key event answers 401 key_retired, and one
+// ended by a deregistration 401 unauthorized, at once and never an empty
+// 200 (review L-2).
+func TestLongPollEndedByKeyEventOrDeregistration(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := h.store.StartDeregWatcher(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, reason string
+		act          func(c *identity.Controller)
+	}{
+		{"key event", "key_retired", func(c *identity.Controller) {
+			if err := identitytest.Rotate(c, uint64(time.Now().UnixMilli())); err != nil {
+				t.Error(err)
+				return
+			}
+			register(t, h.srv, c, "agent", nil)
+		}},
+		{"deregistration", "unauthorized", func(c *identity.Controller) {
+			code, b := signedDo(t, h.srv, c, "deregister", http.MethodPost, "/agents/"+c.AID()+"/deregister", map[string]any{})
+			if code != http.StatusOK {
+				t.Errorf("deregister: %d %s", code, b)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := h.agent(t, "agent")
+			type answer struct {
+				code int
+				body []byte
+				took time.Duration
+			}
+			done := make(chan answer, 1)
+			req := signedRequest(t, h.srv, c, relayauth.ActionPoll, http.MethodPost, "/relay/poll", map[string]any{"wait_ms": 20_000})
+			req.Header.Set("X-ANet-Wire", "4")
+			go func() {
+				start := time.Now()
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					done <- answer{}
+					return
+				}
+				defer resp.Body.Close()
+				b, _ := io.ReadAll(resp.Body)
+				done <- answer{resp.StatusCode, b, time.Since(start)}
+			}()
+			time.Sleep(300 * time.Millisecond)
+			tc.act(c)
+			a := <-done
+			if a.code != http.StatusUnauthorized || !bytes.Contains(a.body, []byte(`"`+tc.reason+`"`)) || a.took > 10*time.Second {
+				t.Fatalf("%d %s after %s, want 401 %s", a.code, a.body, a.took, tc.reason)
+			}
+		})
 	}
 }

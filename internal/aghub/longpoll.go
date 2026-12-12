@@ -72,6 +72,17 @@ func (p *pollWaiters) enter(aid string) *pollWaiter {
 	return w
 }
 
+// end ends the waiting long poll of aid, if any (a key event or a
+// deregistration): it answers after checking the AID again.
+func (p *pollWaiters) end(aid string) {
+	p.mu.Lock()
+	w := p.byAID[aid]
+	p.mu.Unlock()
+	if w != nil {
+		w.preempt()
+	}
+}
+
 // leave forgets w, if it is still the AID's waiter.
 func (p *pollWaiters) leave(w *pollWaiter) {
 	p.mu.Lock()
