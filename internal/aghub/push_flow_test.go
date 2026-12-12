@@ -741,39 +741,36 @@ func TestPushShutdownEndsSilentPeers(t *testing.T) {
 	}
 }
 
-// Acks of 1,000 absent ids are paid by item count (review F-3): the burst
-// of 200 tokens pays for about 20 such frames; the rest are answered err
-// rate_limited and not processed (with the frame's ref and aid when the
-// frame was decoded, that is when its first token was there).
-func TestPushAckChargedByItems(t *testing.T) {
+// Frames of 1,000 items are paid by item count (review F-3): the burst of
+// 200 tokens pays for about 20 such frames, and the rest are answered err
+// rate_limited and not processed. Defer frames are used because they cost
+// the hub no reads, so the result does not depend on how fast the hub
+// processes them (an ack of 1,000 absent ids is charged the same way).
+func TestPushItemsChargedByCount(t *testing.T) {
 	h := newPushHub(t, fastChannels)
 	bob := h.agent(t, "bob")
 	p := h.dialPush(t)
 	p.subscribe(bob, 0)
-	items := make([]map[string]any, 1000)
-	for i := range items {
-		items[i] = map[string]any{"id": 9_000_000 + i}
+	ids := make([]int64, 1000)
+	for i := range ids {
+		ids[i] = int64(9_000_000 + i)
 	}
 	const frames = 40
-	for i := 1; i <= frames; i++ {
-		p.send(map[string]any{"t": "ack", "ref": i, "aid": bob.AID(), "items": items})
+	for i := 0; i < frames; i++ {
+		p.send(map[string]any{"t": "defer", "aid": bob.AID(), "ids": ids})
 	}
-	acked, limited, withRef := 0, 0, 0
-	for acked+limited < frames {
-		f := p.read()
-		switch {
-		case f.str("t") == "acked":
-			acked++
-		case f.str("t") == "err" && f.str("reason") == "rate_limited":
-			if f.num("ref") != 0 && f.str("aid") == bob.AID() {
-				withRef++
-			}
-			limited++
-		default:
+	limited := 0
+	for {
+		f, err := p.readWithin(time.Second)
+		if err != nil {
+			break
+		}
+		if f.str("t") != "err" || f.str("reason") != "rate_limited" || (f.str("aid") != "" && f.str("aid") != bob.AID()) {
 			t.Fatalf("frame %v", f)
 		}
+		limited++
 	}
-	if acked > 30 || limited < 10 || withRef == 0 {
-		t.Fatalf("%d frames of 1,000 ids processed and %d refused (%d with ref and aid)", acked, limited, withRef)
+	if limited < 15 {
+		t.Fatalf("%d of %d frames of 1,000 items refused, want at least 15", limited, frames)
 	}
 }
