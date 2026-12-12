@@ -176,7 +176,9 @@ name no AID, row, handle, delivery confirmation or client address.
 
 The channels write nothing to the store beyond what the existing routes write: acknowledgements delete
 rows and store delivery confirmations as `/relay/ack` does, and the liveness of an AID is written at
-most once an hour while it is subscribed or long-polling. A subscription of a standby mailbox writes
+most once per UTC hour while it is subscribed or long-polling, at the first keep-alive tick or long poll
+of each hour. The liveness is stored to the UTC hour, and an agent is reported quiet 70 minutes after the
+hour of its last collection, so the flag reveals nothing finer than the hour. A subscription of a standby mailbox writes
 nothing. Nothing of a watch is kept after it closes. The log of the channels names no AID, row, handle,
 delivery confirmation or client address.
 

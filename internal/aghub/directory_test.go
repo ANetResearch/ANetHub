@@ -745,7 +745,9 @@ func TestRegistryEntryPrecision(t *testing.T) {
 	kel, _ := identity.MarshalKEL(c.KEL())
 	b64 := base64.RawURLEncoding.EncodeToString
 	for _, quiet := range []bool{false, true} {
-		seen := time.Now().Add(-17 * time.Minute)
+		// Quiet is judged on the UTC hour of the last poll (rev 5): a poll
+		// in the current hour is never quiet.
+		seen := time.Now().UTC().Truncate(time.Hour).Add(time.Second)
 		if quiet {
 			seen = time.Now().Add(-6*time.Hour - 23*time.Minute)
 		}
