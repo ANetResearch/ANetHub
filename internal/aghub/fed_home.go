@@ -795,6 +795,15 @@ func (s *Server) resolveOwner(ctx context.Context, owner, hint string, capEpoch 
 		if e, ok := s.lookupEntry(ctx, owner, peers, haveCache || carded); ok {
 			held = homeInfo{home: e.home, mbox: e.mbox, at: now}
 			s.fedState.putHome(owner, held)
+		} else if hinted != "" {
+			// The hint names a hub that holds no directory entry for the
+			// owner: its standby mailbox, if that hub holds one (SR-10,
+			// connectivity v2 3.3.4 step 3). The entry's home is the
+			// owner's witness; the forward still goes to the hinted hub.
+			if e, ok := s.lookupStandby(ctx, owner, hinted); ok {
+				held = homeInfo{home: e.home, mbox: e.mbox, at: now}
+				s.fedState.putHome(owner, held)
+			}
 		}
 	}
 	home := hinted

@@ -445,7 +445,9 @@ func (s *Server) hKeysPost(w http.ResponseWriter, r *http.Request) {
 		wire3.RefuseDecode(w, err)
 		return
 	}
-	kel, err := s.agentKELEvents(a.AID)
+	// The key history authRegistered verified the request under: the
+	// registration's, or a standby row's (3.3.6).
+	kel, err := seal.ParseKEL(a.KEL)
 	if seal.ReasonOf(err) == seal.ReasonKELTooLarge {
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonKELInvalid, Error: fmt.Sprintf(
 			"The key history this hub holds for this agent is past %d events or %d bytes, which no sender accepts; the agent needs a new identity.",

@@ -117,14 +117,24 @@ func (s *Server) hKELPush(w http.ResponseWriter, r *http.Request) {
 			Error: "The member \"aid\" is not a complete AID; send the agent's own AID as anet prints it."})
 		return
 	}
-	// 4. An AID this hub holds a key history for.
+	// 4. An AID this hub holds a key history for: a registration, a
+	// tombstone, or a standby mailbox (connectivity v2 3.3.4, SR-11).
+	standby := false
 	if known, err := s.store.holdsKEL(req.AID); err != nil {
 		wire3.Internal(w, err)
 		return
 	} else if !known {
-		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnknownAID,
-			Error: "This hub holds no key history for this AID; push it to the hubs that witnessed it."})
-		return
+		_, sb, err := s.store.Standby(req.AID)
+		if err != nil {
+			wire3.Internal(w, err)
+			return
+		}
+		if !sb {
+			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnknownAID,
+				Error: "This hub holds no key history for this AID; push it to the hubs that witnessed it."})
+			return
+		}
+		standby = true
 	}
 	// 5. The pushed key history.
 	raw, err := wire3.DecodeB64URL("kel", req.KEL)
@@ -149,7 +159,12 @@ func (s *Server) hKELPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 6 to 9.
-	res, err := s.store.PushKEL(req.AID, kel)
+	var res KELPushResult
+	if standby {
+		res, err = s.pushStandbyKEL(req.AID, kel)
+	} else {
+		res, err = s.store.PushKEL(req.AID, kel)
+	}
 	switch {
 	case errors.Is(err, ErrKELNotExtended):
 		refuseKELExtension(w, err)

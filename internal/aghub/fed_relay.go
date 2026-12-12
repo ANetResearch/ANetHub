@@ -348,7 +348,7 @@ func (s *Server) ServeForward(w http.ResponseWriter, r *http.Request, peer strin
 			wire3.Refuse(w, wire3.ReasonAccessInvalid)
 			return
 		}
-		m, found, registered, err := s.store.ownerMboxOf(cb.Owner)
+		m, found, registered, err := s.store.mailboxMboxOf(cb.Owner)
 		if err != nil {
 			wire3.Internal(w, err)
 			return
@@ -410,8 +410,9 @@ func (s *Server) ServeForward(w http.ResponseWriter, r *http.Request, peer strin
 			return
 		}
 	}
-	// 9. The recipient.
-	registered, err := s.store.agentRegistered(outer.To)
+	// 9. The recipient: registered here, or holding a standby mailbox here
+	// (connectivity v2, 3.3.6).
+	registered, err := s.store.mailboxHere(outer.To)
 	if err != nil {
 		wire3.Internal(w, err)
 		return
@@ -460,7 +461,7 @@ func (s *Server) ServeForward(w http.ResponseWriter, r *http.Request, peer strin
 	// that writes the row (§4.2.1 steps 9, 10). A refusal gives the tokens
 	// back.
 	queued, err := s.store.RelayEnqueue(RelayItem{To: outer.To, Envelope: body, Digest: digest,
-		Class: class, CapID: capID, Exp: outer.Exp, KID: outer.KID})
+		Class: class, CapID: capID, Exp: outer.Exp, KID: outer.KID, SrcHub: peer})
 	if err != nil || queued.Duplicate {
 		refundAll(takes)
 	}

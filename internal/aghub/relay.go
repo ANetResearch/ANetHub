@@ -119,6 +119,10 @@ type RelayItem struct {
 	// KID is outer key 4, the recipient key the envelope is sealed to, as
 	// seal.ParseOuter read it from Envelope (FS-H1).
 	KID []byte
+	// SrcHub is the AID of the peer hub that forwarded the envelope
+	// (/fed/v3/forward), "" for a local send: relay_message.src_hub, to
+	// whom the federation event channel reports the row gone (3.4.6).
+	SrcHub string
 }
 
 // Queued is what RelayEnqueue did: queued a new row, or found the same
@@ -282,9 +286,14 @@ func (s *Store) relayEnqueue(it RelayItem) (Queued, error) {
 		it.To).Scan(&n, &total); err != nil {
 		return Queued{}, err
 	}
-	if n+1 > s.quota.messages || total+size > s.quota.bytes {
+	// A standby mailbox is a failover buffer: 500 rows, 128 MiB (3.3.6).
+	maxMsgs, maxBytes, err := s.standbyQuota(tx, it.To)
+	if err != nil {
+		return Queued{}, err
+	}
+	if n+1 > maxMsgs || total+size > maxBytes {
 		return Queued{}, fmt.Errorf("%w: %d messages / %d bytes undelivered, limit %d messages / %d bytes",
-			ErrMailboxFull, n, total, s.quota.messages, s.quota.bytes)
+			ErrMailboxFull, n, total, maxMsgs, maxBytes)
 	}
 	if it.Class == seal.CapClassStranger {
 		if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM relay_message WHERE to_aid=? AND class=?`,
@@ -317,13 +326,19 @@ func (s *Store) relayEnqueue(it RelayItem) (Queued, error) {
 	if it.CapID != nil {
 		capID = it.CapID
 	}
+	// The forwarding hub of a /fed/v3/forward row (schema 4); NULL for a
+	// local send.
+	var srcHub any
+	if it.SrcHub != "" {
+		srcHub = it.SrcHub
+	}
 	// The rid is new in this hub (core §2.16 UNIQUE): one that meets a
 	// row's is drawn again (p2p-receipts DLV-H-1).
 	var res sql.Result
 	for attempt := 0; ; attempt++ {
-		res, err = tx.Exec(`INSERT INTO relay_message(rid, to_aid, env_digest, class, cap_id, size, created_at, exp, payload)
-		                     VALUES(?,?,?,?,?,?,?,?,?)`,
-			rid, it.To, it.Digest[:], it.Class, capID, size, nowMS, exp, it.Envelope)
+		res, err = tx.Exec(`INSERT INTO relay_message(rid, to_aid, env_digest, class, cap_id, size, created_at, exp, src_hub, payload)
+		                     VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			rid, it.To, it.Digest[:], it.Class, capID, size, nowMS, exp, srcHub, it.Envelope)
 		if err == nil || attempt == ridAttempts-1 || !strings.Contains(err.Error(), "relay_message.rid") {
 			break
 		}
@@ -601,54 +616,113 @@ func (s *Store) RelayAck(toAID string, ids []int64) (map[int64]bool, error) {
 	if len(ids) == 0 {
 		return map[int64]bool{}, nil
 	}
-	deleted, rids, err := s.relayAck(toAID, ids)
+	deleted, gone, err := s.relayAck(toAID, ids)
 	if err == nil {
-		s.bus.publishGone(rids)
+		s.publishGoneRows(gone)
 	}
 	return deleted, err
 }
 
-func (s *Store) relayAck(toAID string, ids []int64) (map[int64]bool, [][]byte, error) {
+func (s *Store) relayAck(toAID string, ids []int64) (map[int64]bool, goneRows, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, nil, err
+		return nil, goneRows{}, err
 	}
 	defer tx.Rollback()
-	deleted, rids, err := relayAckTx(tx, toAID, ids)
+	deleted, gone, err := relayAckTx(tx, toAID, ids)
 	if err != nil {
-		return nil, nil, err
+		return nil, goneRows{}, err
 	}
-	return deleted, rids, tx.Commit()
+	return deleted, gone, tx.Commit()
 }
 
 // relayAckTx deletes, in tx, the rows of toAID's mailbox that ids name and
 // returns the ids it deleted: the rows this call took out of the mailbox,
-// and no other (DLV-H-3); and their rids, for the mailbox bus.
+// and no other (DLV-H-3); and their rids and forwarding hubs, for the
+// mailbox bus and the federation event channel (goneRows).
 //
 // relay_message uses AUTOINCREMENT, so a deleted id is never reused: a
 // repeated ack for an id that was already deleted cannot remove a later
 // message.
-func relayAckTx(tx *sql.Tx, toAID string, ids []int64) (map[int64]bool, [][]byte, error) {
+func relayAckTx(tx *sql.Tx, toAID string, ids []int64) (map[int64]bool, goneRows, error) {
 	deleted := map[int64]bool{}
-	var rids [][]byte
+	var gone goneRows
 	for _, id := range ids {
 		if deleted[id] {
 			continue
 		}
 		var rid []byte
-		switch err := tx.QueryRow(`DELETE FROM relay_message WHERE id=? AND to_aid=? RETURNING rid`, id, toAID).Scan(&rid); {
+		var src sql.NullString
+		switch err := tx.QueryRow(`DELETE FROM relay_message WHERE id=? AND to_aid=? RETURNING rid, src_hub`, id, toAID).Scan(&rid, &src); {
 		case errors.Is(err, sql.ErrNoRows):
 			continue
 		case err != nil:
-			return nil, nil, err
+			return nil, goneRows{}, err
 		}
 		deleted[id] = true
-		rids = append(rids, rid)
+		gone.add(rid, src)
 	}
-	return deleted, rids, nil
+	return deleted, gone, nil
 }
+
+// goneRows are the rows a deletion took out of the mailbox: every rid, for
+// the mailbox bus, and the rids of rows a peer hub forwarded, by that hub
+// (relay_message.src_hub, schema 4), for the federation event channel
+// (/fed/v4/events, connectivity v2 3.4.6).
+type goneRows struct {
+	rids [][]byte
+	fed  map[string][][]byte
+}
+
+func (g *goneRows) add(rid []byte, src sql.NullString) {
+	g.rids = append(g.rids, rid)
+	if src.Valid && src.String != "" {
+		if g.fed == nil {
+			g.fed = map[string][][]byte{}
+		}
+		g.fed[src.String] = append(g.fed[src.String], rid)
+	}
+}
+
+// deleteGone runs a DELETE ... RETURNING rid, src_hub on relay_message.
+func deleteGone(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, query string, args ...any) (goneRows, error) {
+	rows, err := q.Query(query, args...)
+	if err != nil {
+		return goneRows{}, err
+	}
+	defer rows.Close()
+	var g goneRows
+	for rows.Next() {
+		var rid []byte
+		var src sql.NullString
+		if err := rows.Scan(&rid, &src); err != nil {
+			return goneRows{}, err
+		}
+		g.add(rid, src)
+	}
+	return g, rows.Err()
+}
+
+// publishGoneRows publishes the rids on the mailbox bus and hands the
+// forwarded ones to the federation event channel, if one is wired.
+func (s *Store) publishGoneRows(g goneRows) {
+	s.bus.publishGone(g.rids)
+	if f := s.forwardedGone.Load(); f != nil && len(g.fed) > 0 {
+		for hub, rids := range g.fed {
+			(*f)(hub, rids)
+		}
+	}
+}
+
+// OnForwardedGone installs f, called after every commit that took rows a
+// peer hub forwarded out of the mailbox (ack, expiry, a standby's
+// deletion), with that hub's AID and the rows' rids: the gone events of
+// /fed/v4/events (3.4.6). It must not block.
+func (s *Store) OnForwardedGone(f func(hub string, rids [][]byte)) { s.forwardedGone.Store(&f) }
 
 // deleteReturningRIDs runs a DELETE ... RETURNING rid on relay_message and
 // returns the rids of the rows it deleted.
@@ -688,17 +762,17 @@ func (s *Store) PurgeExpiredRelay(ttl time.Duration, now time.Time) (int, error)
 		return 0, fmt.Errorf("hub: relay TTL must be positive")
 	}
 	s.mu.Lock()
-	rids, err := deleteReturningRIDs(s.db, `DELETE FROM relay_message WHERE created_at < ? RETURNING rid`,
+	gone, err := deleteGone(s.db, `DELETE FROM relay_message WHERE created_at < ? RETURNING rid, src_hub`,
 		now.Add(-ttl).UnixMilli())
 	if err != nil {
 		s.mu.Unlock()
 		return 0, err
 	}
-	n := len(rids)
+	n := len(gone.rids)
 	_, err = s.db.Exec(`DELETE FROM relay_redelivery WHERE window_start <= ?`,
 		now.Add(-RedeliveryWindow).UnixMilli())
 	s.mu.Unlock()
-	s.bus.publishGone(rids)
+	s.publishGoneRows(gone)
 	return n, err
 }
 
@@ -706,13 +780,13 @@ func (s *Store) PurgeExpiredRelay(ttl time.Duration, now time.Time) (int, error)
 // (exp <= now) and returns how many. A row without an exp is not touched.
 func (s *Store) PurgeExpiredByExp(now time.Time) (int, error) {
 	s.mu.Lock()
-	rids, err := deleteReturningRIDs(s.db, `DELETE FROM relay_message WHERE exp IS NOT NULL AND exp <= ? RETURNING rid`, now.UnixMilli())
+	gone, err := deleteGone(s.db, `DELETE FROM relay_message WHERE exp IS NOT NULL AND exp <= ? RETURNING rid, src_hub`, now.UnixMilli())
 	s.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
-	s.bus.publishGone(rids)
-	return len(rids), nil
+	s.publishGoneRows(gone)
+	return len(gone.rids), nil
 }
 
 // relayTables are the wire-3 relay tables (core §2.16). The small columns
@@ -760,6 +834,13 @@ var relayIndexes = []string{
 }
 
 // Meta returns a hub_meta value and whether it is set.
+// SetMeta writes one hub_meta value.
+func (s *Store) SetMeta(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO hub_meta(key, value) VALUES(?,?)
+	    ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
 func (s *Store) Meta(key string) (string, bool, error) {
 	var v string
 	err := s.db.QueryRow(`SELECT value FROM hub_meta WHERE key=?`, key).Scan(&v)
@@ -810,6 +891,11 @@ func (s *Store) ownerMboxOf(aid string) (mbox seal.Mbox, found, registered bool,
 	if err != nil || !registered || keyset == nil {
 		return seal.Mbox{}, false, registered, err
 	}
+	return mboxOfStored(keyset)
+}
+
+// mboxOfStored is the mailbox key of a stored key set.
+func mboxOfStored(keyset []byte) (mbox seal.Mbox, found, registered bool, err error) {
 	signed, err := seal.UnmarshalSignedEncKeySet(keyset)
 	if err != nil {
 		return seal.Mbox{}, false, true, fmt.Errorf("hub: a stored key set does not decode: %w", err)

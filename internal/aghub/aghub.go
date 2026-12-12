@@ -195,6 +195,13 @@ type Store struct {
 	// seen is when this process last wrote each AID's liveness for a
 	// long poll or a push subscription (liveness.go SeenSubscribed).
 	seen *seenThrottle
+	// forwardedGone, when set, is told which rows a peer hub forwarded
+	// left the mailbox (relay.go OnForwardedGone; the federation event
+	// channel, connectivity v2 3.4.6).
+	forwardedGone atomic.Pointer[func(hub string, rids [][]byte)]
+	// standbyIdx is the sorted directory hashes of the standby AIDs
+	// (standbybucket.go).
+	standbyIdx standbyIndex
 }
 
 // kelHooks are the callbacks a Store runs after it stored new key events of
