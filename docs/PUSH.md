@@ -123,7 +123,10 @@ A sender's anonymous side opens one watch per row instead of polling `POST /rela
   or naming another `via_hub`, never reads the copy. Each peer hub has a quota of 100,000 copies; past it
   the copies of that peer that expire first are deleted, and only those, so a peer cannot displace
   another peer's copies or a confirmation of this hub; the evictions are counted per peer hub
-  (`Store.DAckViaEvictions`). The copies are purged with the stored confirmations, are in no backup, and
+  (`Store.DAckViaEvictions`). Residual: within one honest peer's quota, a party that produces 100,000
+  genuine acknowledged rows at that peer and watches them here displaces that peer's older copies (new
+  copies expire last); only rows whose `done` frame was lost and whose copy at the peer has run out are
+  affected. The copies are purged with the stored confirmations, are in no backup, and
   a restored hub starts without them.
 - Frames are limited to 64 KiB in each direction.
 
