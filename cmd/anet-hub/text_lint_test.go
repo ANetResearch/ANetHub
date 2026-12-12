@@ -169,7 +169,7 @@ func TestHubTextCoversTheRegistry(t *testing.T) {
 // subcommands' result and refusal sentences (core CORE-K25).
 var sentenceKeyGroups = map[string]bool{
 	"admit": true, "admissions": true, "admission": true, "grant": true, "clear": true,
-	"redemptions": true, "data": true, "hub_identity": true, "restore": true,
+	"redemptions": true, "data": true, "hub_identity": true, "restore": true, "roster": true,
 }
 
 func sortedSet(m map[string]bool) []string {
@@ -192,6 +192,8 @@ var hubPlaceholders = map[string]bool{
 	"{aid}": true, "{peer}": true, "{n}": true, "{m}": true, "{time}": true, "{path}": true,
 	"{value}": true, "{name}": true, "{flag}": true, "{subcommand}": true, "{key}": true,
 	"{action}": true, "{from}": true, "{to}": true, "{list}": true,
+	// anet-hub roster keygen: the federation public key and its fingerprint.
+	"{pub}": true, "{hash}": true,
 }
 
 // placeholderValues are sample values of each placeholder, for the checks
@@ -212,6 +214,8 @@ var placeholderValues = map[string][]string{
 	"{from}":       {"1"},
 	"{to}":         {"3"},
 	"{list}":       {"ADMIN_TOKEN (anet-hub-admin)", "hub_tag_key, ADMIN_TOKEN (anet-hub-admin)"},
+	"{pub}":        {"tcD9QCAUrVkb7-F5_tTgJ7SiZTmmsqZLIcjcWl3BHVc"},
+	"{hash}":       {"39b18d7e3fc04e155c1be609ec6fe72ab911ee4824193d23a27b95f98d04b64e"},
 }
 
 // subcommandValues are the subcommands a removed flag can name.
