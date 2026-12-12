@@ -38,8 +38,8 @@ The channel replaces polling for nodes of anet 0.4.0. It is a WebSocket upgrade 
      roster assigns to the hub (otherwise `sub_err` `bad_authority`);
    - the AID holds a mailbox here, as a registered agent or as a standby mailbox (`unknown_aid`);
    - `ts` is within five minutes of the hub's clock, `seq` is the key state of the stored key history,
-     and the signature verifies under the current key (`unauthorized`, or `key_retired` for a signature
-     by a retired key);
+     and the signature verifies under the current key (`unauthorized`, also for a signature by a
+     retired key);
    - the replay floor of the identity accepts it (`ts_stale`, `replayed`).
 4. The hub answers `sub_ok` with the number of rows above the cursor and the identity's witness notice,
    then sends the backlog in ascending id order.
@@ -69,7 +69,7 @@ The witness notice is sent in `sub_ok`, on `notice_req`, whenever the hub signs 
 and at least every 30 minutes. A standby mailbox has no notice from this hub; on request it receives
 `notice_error` `not_witness`.
 
-A key rotation of a subscribed AID ends its subscription with `sub_err` `key_retired`; a deregistration
+A key rotation of a subscribed AID ends its subscription with `sub_err` `unauthorized`; a deregistration
 ends it with `sub_err` `unknown_aid`. The node subscribes again with its current key.
 
 ### Keep-alive and close codes

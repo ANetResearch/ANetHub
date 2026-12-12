@@ -19,6 +19,8 @@ import (
 
 	"github.com/ANetResearch/ANetCore/identity"
 	"github.com/ANetResearch/ANetCore/relayauth"
+	"github.com/ANetResearch/ANetCore/wire"
+	"github.com/ANetResearch/ANetCore/wire/wsframe"
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
 	"github.com/ANetResearch/ANetHub/internal/hubid"
@@ -140,6 +142,23 @@ type wsClient struct {
 	t      *testing.T
 	ws     *websocket.Conn
 	frames chan wsRead
+	// channel is the registry's definition of the channel (ws_frames):
+	// every frame the hub sends must be valid by it.
+	channel *wire.Channel
+}
+
+// registryChannel is the ws_frames definition of the channel name.
+func registryChannel(t *testing.T, name string) *wire.Channel {
+	t.Helper()
+	r, err := wire.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := r.Channel(name)
+	if ch == nil {
+		t.Fatalf("the registry has no channel %s", name)
+	}
+	return ch
 }
 
 // wsRead is one result of the reader: a message or the error that ended it.
@@ -181,7 +200,11 @@ func (h *pushHub) dialWS(t *testing.T, path, proto string, hdr http.Header) (*ws
 		return nil, resp, err
 	}
 	ws.SetReadLimit(8 << 20)
-	c := &wsClient{t: t, ws: ws}
+	name := "push"
+	if path == aghub.WatchPath {
+		name = "watch"
+	}
+	c := &wsClient{t: t, ws: ws, channel: registryChannel(t, name)}
 	t.Cleanup(func() { _ = ws.CloseNow() })
 	if !h.noReader {
 		c.startReader()
@@ -219,6 +242,9 @@ func (c *wsClient) readWithin(d time.Duration) (frame, error) {
 	typ, data := r.typ, r.data
 	if typ != websocket.MessageText {
 		return nil, fmt.Errorf("a %v message", typ)
+	}
+	if _, err := wsframe.Validate(c.channel, "hub", data); err != nil {
+		c.t.Errorf("the hub sent a frame the registry refuses: %v\n%s", err, data)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()

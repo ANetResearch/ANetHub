@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ANetResearch/ANetCore/seal"
+
 	"github.com/ANetResearch/ANetHub/internal/wire3"
 )
 
@@ -249,13 +251,25 @@ type watchFrameItem struct {
 	Handle *string `json:"handle"`
 }
 
+// The shape of the items (1 to 64, each rid and handle base64url of 16
+// bytes) is the frame's, as the registry defines it (ws_frames.watch): an
+// item of another shape is bad_frame, not bad_status_query.
 func (f *watchFrame) check() error {
 	if err := required(f.Items != nil, "items"); err != nil {
 		return err
 	}
+	if len(f.Items) < 1 || len(f.Items) > MaxStatusItems {
+		return fmt.Errorf("%w: items holds 1 to %d items", errBadFrame, MaxStatusItems)
+	}
 	for _, it := range f.Items {
 		if it.RID == nil || it.Handle == nil {
 			return fmt.Errorf("%w: an item needs rid and handle", errBadFrame)
+		}
+		if _, err := wire3.DecodeB64URLSize("rid", *it.RID, RIDLen); err != nil {
+			return fmt.Errorf("%w: rid", errBadFrame)
+		}
+		if _, err := wire3.DecodeB64URLSize("handle", *it.Handle, seal.HandleLen); err != nil {
+			return fmt.Errorf("%w: handle", errBadFrame)
 		}
 	}
 	if f.ViaHub != nil {
@@ -273,6 +287,11 @@ type gotFrame struct {
 func (f *gotFrame) check() error {
 	if len(f.RIDs) < 1 || len(f.RIDs) > MaxStatusItems {
 		return fmt.Errorf("%w: rids holds 1 to %d rids", errBadFrame, MaxStatusItems)
+	}
+	for _, r := range f.RIDs {
+		if _, err := wire3.DecodeB64URLSize("rid", r, RIDLen); err != nil {
+			return fmt.Errorf("%w: rid", errBadFrame)
+		}
 	}
 	return nil
 }

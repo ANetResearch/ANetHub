@@ -2,13 +2,26 @@ package aghub
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
+
+	"github.com/ANetResearch/ANetCore/wire"
+	"github.com/ANetResearch/ANetCore/wire/wsframe"
 )
 
 // The frame decoders of the push and watch channels (3.1.4, 3.2) on any
 // input: no panic; a frame they accept has every required member, and
-// decoding its own encoding again accepts it again.
+// decoding its own encoding again accepts it again. They agree with the
+// registry's definition of the frames (wire/wsframe): a frame one accepts
+// the other accepts, except that an ack whose items are not valid is the
+// decoder's to refuse item by item (bad_ack_item, DLV-W-14) and the
+// registry's as a bad frame.
 func FuzzPushFrames(f *testing.F) {
+	reg, err := wire.Load()
+	if err != nil {
+		f.Fatal(err)
+	}
+	pushCh, watchCh := reg.Channel("push"), reg.Channel("watch")
 	aid := "bafyreihnnooeomsi5widaw5oc2xiisivmuipzalyxxb7mybqwu4uj7ipay"
 	for _, s := range []string{
 		`{"t":"sub","aid":"` + aid + `","seq":0,"ts":1,"authority":"hub.example.org","sig":"` +
@@ -30,6 +43,11 @@ func FuzzPushFrames(f *testing.F) {
 		if err != nil {
 			return
 		}
+		ch := pushCh
+		if typ == "watch" || typ == "got" {
+			ch = watchCh
+		}
+		_, regErr := wsframe.Validate(ch, "node", raw)
 		var v interface{ check() error }
 		switch typ {
 		case "sub":
@@ -49,8 +67,14 @@ func FuzzPushFrames(f *testing.F) {
 		default:
 			return
 		}
-		if decodeFrame(raw, v) != nil {
+		if err := decodeFrame(raw, v); err != nil {
+			if regErr == nil && typ != "ack" {
+				t.Fatalf("%s: the registry takes it, the decoder refuses it: %v", raw, err)
+			}
 			return
+		}
+		if regErr != nil && typ != "ack" && !errors.Is(regErr, wsframe.ErrTooLarge) {
+			t.Fatalf("%s: the decoder takes it, the registry refuses it: %v", raw, regErr)
 		}
 		again, err := json.Marshal(v)
 		if err != nil {

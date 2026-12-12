@@ -40,6 +40,6 @@ require (
 )
 
 // TEMPORARY (work package H1): ANetCore v0.17.0 is not tagged yet; build
-// against the C1 branch (wp/v4-core, commit 0334c75) in a local worktree.
+// against the C1 branch (wp/v4-core, commit 3deafe4) in a local worktree.
 // Remove this replace and require v0.17.0 before the release.
 replace github.com/ANetResearch/ANetCore => ../ANetCore-H1

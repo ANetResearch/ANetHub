@@ -45,7 +45,7 @@ import (
 // answers to the node's acks; the node acks, defers and asks again (redo)
 // on the same connection, without another signature. A newer sub of the AID
 // on another connection takes it over (moved), and a key event or a
-// deregistration of the AID ends it (sub_err key_retired or unknown_aid):
+// deregistration of the AID ends it (sub_err unauthorized or unknown_aid):
 // a subscription speaks for its AID only while the key that signed it is
 // the AID's current one.
 //
@@ -108,8 +108,10 @@ const (
 )
 
 // The reasons a subscription ends with that are not the sub's own refusal.
+// A key event is unauthorized, as a sub by a retired key is: the push
+// channel's reasons (3.1.10, registry ws_frames.push) have no key_retired.
 const (
-	reasonKeyRetired = wire3.ReasonKeyRetired
+	reasonKeyChanged = wire3.ReasonUnauthorized
 	reasonUnknownAID = wire3.ReasonUnknownAID
 )
 
@@ -799,7 +801,7 @@ type verifiedSub struct {
 // in this order: the authority is one of this hub's (bad_authority); the AID
 // has a mailbox here (unknown_aid); ts within MaxSkew (unauthorized); seq
 // and the signature under the tip of the stored key history (unauthorized,
-// key_retired); RC1 (ts_stale, replayed). A standby AID is accepted while
+// a retired key included); RC1 (ts_stale, replayed). A standby AID is accepted while
 // its row exists, also when its last notice is stale, so that queued mail
 // drains (3.3.6, N-13). For a registered AID it also does what an
 // authenticated request does: the release from a restore quarantine and the
@@ -846,9 +848,6 @@ func (s *Server) verifySub(f *subFrame, nonce []byte, ip net.IP) (verifiedSub, *
 		return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
 	}
 	if af := signatureFailure(relayauth.ActionPush, a, pre, kel); af != nil {
-		if af.reason == wire3.ReasonKeyRetired {
-			return verifiedSub{}, &subRefusal{reason: wire3.ReasonKeyRetired}
-		}
 		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnauthorized}
 	}
 	if af := s.rc1Check(a, relayauth.ActionPush, now); af != nil {
@@ -870,7 +869,7 @@ func (s *Server) verifySub(f *subFrame, nonce []byte, ip net.IP) (verifiedSub, *
 // stillCurrent reports why an accepted sub no longer speaks for its AID
 // ("" when it does): the AID's registration is gone (unknown_aid), or its
 // key history is no longer the one the sub was verified against
-// (key_retired).
+// (unauthorized).
 func (s *Server) stillCurrent(aid string, v verifiedSub) wire3.Reason {
 	if v.standby {
 		return ""
@@ -880,7 +879,7 @@ func (s *Server) stillCurrent(aid string, v verifiedSub) wire3.Reason {
 		return wire3.ReasonUnknownAID
 	}
 	if !bytes.Equal(cur, v.kel) {
-		return wire3.ReasonKeyRetired
+		return reasonKeyChanged
 	}
 	return ""
 }

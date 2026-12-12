@@ -164,10 +164,10 @@ func TestWatchRefusals(t *testing.T) {
 		{"got first", `{"t":"got","rids":["` + rid + `"]}`, "bad_frame"},
 		{"unknown member", `{"t":"watch","items":[{"rid":"` + rid + `","handle":"` + handle + `"}],"x":1}`, "bad_frame"},
 		{"item member", `{"t":"watch","items":[{"rid":"` + rid + `","handle":"` + handle + `","via_hub":"x"}]}`, "bad_frame"},
-		{"no items", `{"t":"watch","items":[]}`, "bad_status_query"},
-		{"short rid", `{"t":"watch","items":[{"rid":"AAAA","handle":"` + handle + `"}]}`, "bad_status_query"},
+		{"no items", `{"t":"watch","items":[]}`, "bad_frame"},
+		{"short rid", `{"t":"watch","items":[{"rid":"AAAA","handle":"` + handle + `"}]}`, "bad_frame"},
 		{"65 items", `{"t":"watch","items":[` + strings.Repeat(`{"rid":"`+rid+`","handle":"`+handle+`"},`, 64) +
-			`{"rid":"` + rid + `","handle":"` + handle + `"}]}`, "bad_status_query"},
+			`{"rid":"` + rid + `","handle":"` + handle + `"}]}`, "bad_frame"},
 		{"via not an AID", `{"t":"watch","items":[{"rid":"` + rid + `","handle":"` + handle + `"}],"via_hub":"x"}`, "bad_frame"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

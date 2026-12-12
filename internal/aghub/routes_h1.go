@@ -90,9 +90,9 @@ func newChannels(s *Server) *channels {
 		polls: newPollWaiters(), cfg: defaultChanConfig(), ctx: ctx, cancel: cancel}
 	// A subscription speaks for its AID only while the key it was signed
 	// with is the AID's current one and the AID is registered here: a new
-	// key event or a deregistration ends it (sub_err key_retired or
+	// key event or a deregistration ends it (sub_err unauthorized or
 	// unknown_aid), and the node subscribes again with its current key.
-	s.store.OnKELExtended(func(aid string) { c.push.revoke(aid, reasonKeyRetired) })
+	s.store.OnKELExtended(func(aid string) { c.push.revoke(aid, reasonKeyChanged) })
 	s.store.OnDeregistered(func(aid string) { c.push.revoke(aid, reasonUnknownAID) })
 	return c
 }

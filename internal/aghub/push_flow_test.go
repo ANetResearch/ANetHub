@@ -50,19 +50,20 @@ func TestPushSubRefusals(t *testing.T) {
 	other.subRefused(sub, "unauthorized")
 
 	// A retired key: bob rotates; a sub signed with the old key is
-	// key_retired, and the subscription it had ends.
+	// unauthorized, and the subscription it had ends with sub_err
+	// unauthorized (the push channel has no key_retired, 3.1.10).
 	old := bob.Snapshot()
 	if err := identitytest.Rotate(bob, uint64(time.Now().UnixMilli())); err != nil {
 		t.Fatal(err)
 	}
 	register(t, h.srv, bob, "bob", nil)
-	if f := p.expect("sub_err"); f.str("reason") != "key_retired" || f.str("aid") != bob.AID() {
+	if f := p.expect("sub_err"); f.str("reason") != "unauthorized" || f.str("aid") != bob.AID() {
 		t.Fatalf("the subscription signed with the retired key: %v", f)
 	}
 	ts := uint64(signingNow().UnixMilli())
 	sig, seq := old.Sign(pushPreimage(t, bob.AID(), h.aid, ts, other.nonce, h.authority))
 	other.subRefused(map[string]any{"t": "sub", "aid": bob.AID(), "seq": seq, "ts": ts, "authority": h.authority,
-		"sig": relayauth.EncodeSig(sig), "after": 0}, "key_retired")
+		"sig": relayauth.EncodeSig(sig), "after": 0}, "unauthorized")
 	other.subscribe(bob, 0)
 }
 
