@@ -121,6 +121,15 @@ func (s *Server) SetRosterAuthorities(f func() []string) { s.chans.rosterAuths =
 // the peer for its state at once instead of waiting for its schedule.
 func (s *Server) PeerRowsGone(rids [][]byte) { s.store.bus.publishGone(rids) }
 
+// StandbyChanged tells the push channel that the standby row of aid was
+// written or deleted (package H2 calls it after every such change: a new
+// key history, a deletion, an expiry). The subscription of aid, if any, is
+// checked against the row again: it ends with sub_err unknown_aid when the
+// row is gone and unauthorized when its key history is no longer the one
+// the sub was verified against (3.1.3, rev 5; review M-2). A change that
+// keeps the key history leaves it alone.
+func (s *Server) StandbyChanged(aid string) { s.chans.push.recheck(aid) }
+
 // SetStandbyMailboxes installs the standby mailboxes (package H2): lookup
 // answers, for an AID not registered here, the stored key history of its
 // standby row and whether the row exists. The push channel only reads it:

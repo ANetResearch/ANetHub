@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ANetResearch/ANetCore/identity"
+	"github.com/ANetResearch/ANetCore/identity/identitytest"
 	"github.com/ANetResearch/ANetCore/seal"
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
@@ -172,7 +174,96 @@ func TestPushStandbyMailbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.subRefused(p.subFrame(stranger, subSpec{}), "unknown_aid")
-	if n := lookups.Load(); n != 2 {
-		t.Fatalf("%d standby lookups, want 2", n)
+	// The standby sub reads the row when it is verified and again after
+	// the claim; the stranger's once.
+	if n := lookups.Load(); n != 3 {
+		t.Fatalf("%d standby lookups, want 3", n)
+	}
+}
+
+// A standby subscription ends when its row changes under it (review M-2):
+// H2 calls StandbyChanged after every write or deletion of a standby row,
+// and the subscription is checked against the row again: a new key history
+// ends it with unauthorized, a deleted row with unknown_aid; a write that
+// keeps the key history leaves it alone.
+func TestPushStandbyRevocation(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	standby, err := aghub.NewAgentForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	rows := map[string][]byte{}
+	setRow := func() {
+		kel, err := identity.MarshalKEL(standby.KEL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		rows[standby.AID()] = kel
+		mu.Unlock()
+	}
+	setRow()
+	h.s.SetStandbyMailboxes(func(aid string) ([]byte, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		kel, ok := rows[aid]
+		return kel, ok, nil
+	})
+	p := h.dialPush(t)
+	p.subscribe(standby, 0)
+	h.s.StandbyChanged(standby.AID())
+	p.quiet(300 * time.Millisecond)
+
+	if err := identitytest.Rotate(standby, uint64(time.Now().UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	setRow()
+	h.s.StandbyChanged(standby.AID())
+	if f := p.expect("sub_err"); f.str("reason") != "unauthorized" || f.str("aid") != standby.AID() {
+		t.Fatalf("after a new key history: %v", f)
+	}
+	p.subscribe(standby, 0)
+
+	mu.Lock()
+	delete(rows, standby.AID())
+	mu.Unlock()
+	h.s.StandbyChanged(standby.AID())
+	if f := p.expect("sub_err"); f.str("reason") != "unknown_aid" {
+		t.Fatalf("after the row was deleted: %v", f)
+	}
+	p.send(map[string]any{"t": "notice_req", "aid": standby.AID()})
+	if e := p.expect("err"); e.str("reason") != "not_subscribed" {
+		t.Fatalf("the ended subscription still answers: %v", e)
+	}
+}
+
+// An ack sent after a key event is not executed under the ended
+// subscription (review L-1): the key history is read again first.
+func TestPushAckAfterKeyEvent(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	bob := h.agent(t, "bob")
+	q := h.queue(t, bob, uniqueCT(8))
+	p := h.dialPush(t)
+	p.subscribe(bob, 0)
+	p.mailIDs(bob.AID(), 1)
+	// The key history changes in the store without the hook that would
+	// tell the connection, as if the ack had overtaken it.
+	if err := identitytest.Rotate(bob, uint64(time.Now().UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	kel, err := identity.MarshalKEL(bob.KEL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetAgentKELForTest(bob.AID(), kel); err != nil {
+		t.Fatal(err)
+	}
+	p.send(map[string]any{"t": "ack", "ref": 1, "aid": bob.AID(), "items": []map[string]any{{"id": q.ID}}})
+	if f := p.expect("sub_err"); f.str("reason") != "unauthorized" {
+		t.Fatalf("an ack after the key event: %v", f)
+	}
+	if n, _ := h.store.RelayPending(bob.AID()); n != 1 {
+		t.Fatal("the ack deleted the row under the ended subscription")
 	}
 }

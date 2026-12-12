@@ -73,7 +73,9 @@ and at least every 30 minutes. A standby mailbox has no notice from this hub; on
 `notice_error` `not_witness`.
 
 A key rotation of a subscribed AID ends its subscription with `sub_err` `unauthorized`; a deregistration
-ends it with `sub_err` `unknown_aid`. The node subscribes again with its current key.
+ends it with `sub_err` `unknown_aid`; a standby mailbox's subscription ends the same way when its row
+receives a new key history or is deleted. Before an `ack` is executed the key history is read again, so
+an `ack` never deletes rows under a subscription that a key event has ended. The node subscribes again with its current key.
 
 ### Keep-alive and close codes
 
@@ -195,6 +197,7 @@ delivery confirmation or client address.
 | `Server.SetRosterSeq(func() uint64)` | The roster seq stated in `hello` |
 | `Server.SetRosterAuthorities(func() []string)` | The authorities the roster assigns to this hub |
 | `Server.SetStandbyMailboxes(lookup)` | The key history of a standby mailbox; the channel only reads it |
+| `Server.StandbyChanged(aid)` | Called after every write or deletion of a standby row: the subscription of the AID is checked against the row again and ends with `unauthorized` (new key history) or `unknown_aid` (row gone) |
 | `Server.PeerRowsGone(rids)` | Rows forwarded to a peer that left its mailbox, from the peer's event channel |
 | `Server.SetChannelLimits(limits)`, `ChannelLimits.Check()` | The operator budgets |
 | `Server.SetMailboxEvents(path)`, `ParseEventSinkURL(raw)` | The event sink |

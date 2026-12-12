@@ -66,3 +66,10 @@ func (s *Store) AgeNoticeForTest(aid string, d time.Duration) error {
 	_, err := s.db.Exec(`UPDATE notice_cache SET observed_at = observed_at - ? WHERE aid = ?`, d.Milliseconds(), aid)
 	return err
 }
+
+// SetAgentKELForTest replaces the stored key history of aid without the
+// hooks a registration runs.
+func (s *Store) SetAgentKELForTest(aid string, kel []byte) error {
+	_, err := s.db.Exec(`UPDATE agent SET kel=? WHERE aid=?`, kel, aid)
+	return err
+}

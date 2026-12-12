@@ -277,6 +277,17 @@ func (r *pushRegistry) revoke(aid string, reason wire3.Reason) {
 }
 
 // count is the number of subscriptions.
+// recheck asks the connection that carries aid to check its subscription
+// against the store again.
+func (r *pushRegistry) recheck(aid string) {
+	r.mu.Lock()
+	sub := r.byAID[aid]
+	r.mu.Unlock()
+	if sub != nil {
+		sub.conn.post(func(in *pushInbox) { in.recheck[sub] = true })
+	}
+}
+
 func (r *pushRegistry) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -317,11 +328,15 @@ type pushInbox struct {
 	notices map[string][]byte
 	moved   map[*pushSub]bool
 	revoked map[*pushSub]wire3.Reason
+	// recheck: the subscription's mailbox changed outside the registered
+	// agent's hooks (a standby row was rewritten or deleted); the loop
+	// checks it against the store again (stillCurrent).
+	recheck map[*pushSub]bool
 }
 
 func newPushInbox() pushInbox {
 	return pushInbox{mail: map[string]int64{}, notices: map[string][]byte{},
-		moved: map[*pushSub]bool{}, revoked: map[*pushSub]wire3.Reason{}}
+		moved: map[*pushSub]bool{}, revoked: map[*pushSub]wire3.Reason{}, recheck: map[*pushSub]bool{}}
 }
 
 // wsMessage is one message the reader took from the WebSocket.
@@ -918,11 +933,24 @@ func (s *Server) verifySub(f *subFrame, nonce []byte, ip net.IP) (verifiedSub, *
 }
 
 // stillCurrent reports why an accepted sub no longer speaks for its AID
-// ("" when it does): the AID's registration is gone (unknown_aid), or its
-// key history is no longer the one the sub was verified against
-// (unauthorized).
+// ("" when it does): the AID's registration or standby row is gone
+// (unknown_aid), or its key history is no longer the one the sub was
+// verified against (unauthorized). A standby row that cannot be read ends
+// the subscription too: the node subscribes again and is answered then.
 func (s *Server) stillCurrent(aid string, v verifiedSub) wire3.Reason {
 	if v.standby {
+		if s.chans.standby == nil {
+			return wire3.ReasonUnknownAID
+		}
+		kel, ok, err := s.chans.standby(aid)
+		switch {
+		case err != nil:
+			return reasonKeyChanged
+		case !ok:
+			return wire3.ReasonUnknownAID
+		case !bytes.Equal(kel, v.kel):
+			return reasonKeyChanged
+		}
 		return ""
 	}
 	cur, err := s.store.AgentKEL(aid)
@@ -959,6 +987,14 @@ func (c *pushConn) onInbox() error {
 	in := c.inbox
 	c.inbox = newPushInbox()
 	c.mu.Unlock()
+	for sub := range in.recheck {
+		if _, gone := in.revoked[sub]; gone || c.subs[sub.aid] != sub {
+			continue
+		}
+		if why := c.s.stillCurrent(sub.aid, verifiedSub{kel: sub.kel, standby: sub.standby}); why != "" {
+			in.revoked[sub] = why
+		}
+	}
 	for sub, reason := range in.revoked {
 		if c.subs[sub.aid] != sub {
 			continue
@@ -1082,6 +1118,19 @@ func (c *pushConn) settle(sub *pushSub, ids []int64) error {
 // (DLV-W-14: an invalid item refuses the whole frame, nothing deleted).
 func (c *pushConn) onAck(f *ackFrame) error {
 	aid, ref := *f.AID, *f.Ref
+	// A revocation handed to the loop before this frame is taken first,
+	// and the key history is read again: an ack never deletes rows under
+	// a subscription a key event or a deregistration has ended (review
+	// L-1).
+	if err := c.onInbox(); err != nil {
+		return err
+	}
+	if sub := c.subs[aid]; sub != nil {
+		if why := c.s.stillCurrent(aid, verifiedSub{kel: sub.kel, standby: sub.standby}); why != "" {
+			c.drop(sub)
+			return c.send(subErrFrame{T: "sub_err", AID: aid, Reason: string(why)})
+		}
+	}
 	sub := c.subs[aid]
 	if sub == nil {
 		return c.send(errFrame{T: "err", Reason: string(wire3.ReasonNotSubscribed), Ref: &ref, AID: aid})
