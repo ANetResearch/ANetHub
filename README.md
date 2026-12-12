@@ -320,7 +320,10 @@ To report a vulnerability, see ANet's
 
 | Interface | Purpose |
 |---|---|
-| `GET /hub/identity` | Hub AID, key history and wire version |
+| `GET /hub/identity` | Hub AID, key history and the wire of the answer (3, or 4 for a wire-4 request) |
+| `GET /v4/push` | Push channel for anet 0.4.0 nodes: subscriptions signed per identity, mail, acknowledgements and notices ([docs/PUSH.md](docs/PUSH.md)) |
+| `GET /v4/watch` | Watch channel: delivery status of one handed-over row, pushed to the sender's anonymous side ([docs/PUSH.md](docs/PUSH.md)) |
+| `POST /relay/poll` with `wait_ms` | Long poll on wire 4, the fallback of the push channel |
 | `/healthz` | Version, commit and build time; `X-Anet-Wire` reports the wire version |
 | `/fed/v3/*` | Signed peer-hub calls checked against pinned key histories |
 | `/x402/supply`, `/x402/issuance`, `/x402/issuance/head` | Published credit-supply totals |
@@ -373,6 +376,7 @@ Build from a reviewed commit and compare it with the commit reported by the runn
 | [Upgrading to 0.3](https://docs.agentnetwork.org.cn/docs/en/latest/upgrading.html) | Breaking release and fresh-data requirements |
 | [Security model](https://docs.agentnetwork.org.cn/docs/en/latest/reference/security.html) | Security guarantees and limitations |
 | [Operator console routes](docs/ADMIN.md) | Console interfaces |
+| [Push channel, watch channel and long poll](docs/PUSH.md) | Hub wires 3 and 4, subscriptions, budgets, flags, event sink and counters |
 | [Stored data](docs/DATA-ASSETS.md) | Tables and retention periods |
 
 ## Building from source

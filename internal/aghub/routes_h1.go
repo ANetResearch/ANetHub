@@ -114,6 +114,12 @@ func (s *Server) SetRosterSeq(f func() uint64) { s.chans.rosterSeq = f }
 // sub may name besides those of -public-url and --relay-url.
 func (s *Server) SetRosterAuthorities(f func() []string) { s.chans.rosterAuths = f }
 
+// PeerRowsGone tells the watch channel that rows this hub forwarded to a
+// peer left the peer's mailbox: the gone frames of the peer's federation
+// event channel (/fed/v4/events, 3.4.6). A watch of one of those rids asks
+// the peer for its state at once instead of waiting for its schedule.
+func (s *Server) PeerRowsGone(rids [][]byte) { s.store.bus.publishGone(rids) }
+
 // SetStandbyMailboxes installs the standby mailboxes (package H2): lookup
 // answers, for an AID not registered here, the stored key history of its
 // standby row and whether the row exists. The push channel only reads it:
@@ -125,8 +131,8 @@ func (s *Server) SetStandbyMailboxes(lookup func(aid string) (kel []byte, ok boo
 
 // ShutdownChannels ends the push and watch connections and the long polls
 // when the hub stops: no new connection is taken (503 shutdown), every push
-// connection receives bye shutdown and is closed 4000, every watch
-// connection is closed 4000, and every waiting long poll answers its empty
+// connection receives bye shutdown and is closed 4503, every watch
+// connection is closed 4503, and every waiting long poll answers its empty
 // page. It returns when they have ended or ctx is done.
 func (s *Server) ShutdownChannels(ctx context.Context) {
 	c := s.chans

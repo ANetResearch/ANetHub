@@ -329,7 +329,7 @@ func TestWatchViaHub(t *testing.T) {
 	if _, err := peer.store.RelayAck(bob.AID(), []int64{q2.ID}); err != nil {
 		t.Fatal(err)
 	}
-	h.store.PublishGoneForTest(q2.RID)
+	h.s.PeerRowsGone([][]byte{q2.RID})
 	f, err = w.readWithin(2 * time.Second)
 	if err != nil || f.items()[0].str("state") != "unknown" {
 		t.Fatalf("after the gone event: %v %v", f, err)

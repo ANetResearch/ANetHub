@@ -58,8 +58,3 @@ func (s *Store) DAckExpForTest(handle []byte) (int64, error) {
 	}
 	return exp, err
 }
-
-// PublishGoneForTest publishes on the bus that the rows rids left their
-// mailbox, as the federation event channel (package H2) does for rows
-// queued at a peer.
-func (s *Store) PublishGoneForTest(rids ...[]byte) { s.bus.publishGone(rids) }
