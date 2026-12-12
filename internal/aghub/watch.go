@@ -3,7 +3,6 @@ package aghub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -361,9 +360,9 @@ func statusItemOf(it *watchItem) statusFrameItem {
 }
 
 // states is the answer for items: this hub's mailbox and confirmations
-// without the cut, the peer's by /fed/v3/relay-status completed by the
-// dacks this hub keeps for it (peer_dack.go), or unknown for a hub this one
-// does not deliver to.
+// without the cut; for a delivery peer, the copies this hub keeps in
+// custody and the peer's answer by /fed/v3/relay-status for the rest
+// (peer_dack.go); or unknown for a hub this one does not deliver to.
 func (c *watchConn) states(items []*watchItem) ([]StatusResult, error) {
 	q := make([]StatusItem, len(items))
 	for i, it := range items {
@@ -378,17 +377,11 @@ func (c *watchConn) states(items []*watchItem) ([]StatusResult, error) {
 		return out, nil
 	case c.via != "":
 		c.lastAsk = time.Now()
-		results, _ := c.s.askPeerStatus(c.ctx, c.via, q)
-		if results == nil {
-			c.s.delivery.counters.statusPeerError.Add(1)
-			return nil, errors.New("hub: the peer hub did not answer")
-		}
-		// The peer cut its dack at this ask; the one it gave is kept here
-		// until got, before any status frame carries it (SR-16).
-		if err := c.s.store.holdPeerDAcks(q, results); err != nil {
-			return nil, err
-		}
-		return results, nil
+		// The copies in custody answer first; the peer's done answers
+		// are committed to relay_dack_via before any status frame
+		// carries them, and a failed commit is a failed ask (SR-16).
+		results, _, err := c.s.viaStatus(c.ctx, c.via, q, false)
+		return results, err
 	}
 	return c.s.store.RelayStatusPeek(q)
 }
@@ -419,7 +412,7 @@ func (c *watchConn) onGot(m wsMessage) error {
 	if decodeFrame(m.data, &f) != nil {
 		return c.badFrame()
 	}
-	var cut [][]byte
+	var cut, cutVia [][]byte
 	for _, raw := range f.RIDs {
 		rid, err := wire3.DecodeB64URLSize("rids", raw, RIDLen)
 		if err != nil {
@@ -434,16 +427,22 @@ func (c *watchConn) onGot(m wsMessage) error {
 				x.got = true
 				c.ch.counters.watchGot.Add(1)
 				c.s.delivery.counters.fetched.Add(1)
-				// A row of this hub, or the dack a peer gave that
+				// A row of this hub, or the copy of a peer's dack
 				// this hub keeps until got (peer_dack.go).
-				if !c.unknown {
+				switch {
+				case c.via == "":
 					cut = append(cut, x.handle)
+				case !c.unknown:
+					cutVia = append(cutVia, x.handle)
 				}
 			}
 		}
 	}
 	if err := c.s.store.CutDAcks(cut); err != nil {
 		_ = err // the confirmation keeps its time; nothing is lost
+	}
+	if err := c.s.store.CutViaDAcks(c.via, cutVia); err != nil {
+		_ = err // as above
 	}
 	return c.maybeDone()
 }

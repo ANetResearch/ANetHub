@@ -740,7 +740,8 @@ var relayTables = []string{
 	   count INTEGER NOT NULL,
 	   window_start INTEGER NOT NULL
 	 ) WITHOUT ROWID`,
-	dackTable, // the delivery confirmations (dack.go)
+	dackTable,    // the delivery confirmations (dack.go)
+	dackViaTable, // the copies of peers' confirmations (peer_dack.go)
 }
 
 // relayIndexes are created after relayTables.
@@ -751,6 +752,8 @@ var relayIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_relay_cap ON relay_message(to_aid, cap_id) WHERE cap_id IS NOT NULL`,
 	`CREATE INDEX IF NOT EXISTS idx_relay_redelivery ON relay_redelivery(window_start)`,
 	dackIndex,
+	dackViaIndex,
+	dackViaPeerIndex,
 }
 
 // Meta returns a hub_meta value and whether it is set.

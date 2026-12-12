@@ -87,3 +87,40 @@ func (s *Store) ExpireDAckForTest(handle []byte) error {
 	_, err := s.db.Exec(`UPDATE relay_dack SET exp=1 WHERE handle=?`, handle)
 	return err
 }
+
+// DAckViaExpForTest is the exp (unix ms) of the copy kept of via's dack for
+// handle, or 0 when none is kept.
+func (s *Store) DAckViaExpForTest(handle []byte, via string) (int64, error) {
+	var exp int64
+	err := s.db.QueryRow(`SELECT exp FROM relay_dack_via WHERE handle=? AND via_hub=?`, handle, via).Scan(&exp)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return exp, err
+}
+
+// DAckViaRowsForTest is the number of copies kept of via's dacks ("" for
+// every peer).
+func (s *Store) DAckViaRowsForTest(via string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM relay_dack_via WHERE ?='' OR via_hub=?`, via, via).Scan(&n)
+	return n, err
+}
+
+// AgeDAckViaForTest moves every kept copy d closer to its end, as if d had
+// passed.
+func (s *Store) AgeDAckViaForTest(d time.Duration) error {
+	_, err := s.db.Exec(`UPDATE relay_dack_via SET exp = exp - ?`, d.Milliseconds())
+	return err
+}
+
+// FailDAckViaSavesForTest makes every insert into relay_dack_via fail
+// (fail true) or succeed again.
+func (s *Store) FailDAckViaSavesForTest(fail bool) error {
+	q := `DROP TRIGGER IF EXISTS fail_dack_via`
+	if fail {
+		q = `CREATE TRIGGER fail_dack_via BEFORE INSERT ON relay_dack_via BEGIN SELECT RAISE(ABORT, 'test'); END`
+	}
+	_, err := s.db.Exec(q)
+	return err
+}

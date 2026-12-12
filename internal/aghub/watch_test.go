@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/identity"
 	"github.com/ANetResearch/ANetCore/seal"
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
@@ -254,11 +255,16 @@ type fakeFed struct {
 	peer  string
 	store *aghub.Store
 	asked atomic.Int32
+	// extra, when set, is a second delivery peer answered from the same
+	// store.
+	extra string
 }
 
-func (f *fakeFed) DeliveryPeers() []string        { return []string{f.peer} }
-func (f *fakeFed) IsDeliveryPeer(aid string) bool { return aid == f.peer }
-func (f *fakeFed) DeliveryPeerAt(string) string   { return "" }
+func (f *fakeFed) DeliveryPeers() []string { return []string{f.peer} }
+func (f *fakeFed) IsDeliveryPeer(aid string) bool {
+	return aid == f.peer || (f.extra != "" && aid == f.extra)
+}
+func (f *fakeFed) DeliveryPeerAt(string) string { return "" }
 func (f *fakeFed) Forward(context.Context, string, []byte, string) (*http.Response, error) {
 	return nil, io.EOF
 }
@@ -362,93 +368,6 @@ func TestWatchPeerDownAndFrameLimit(t *testing.T) {
 	w.closedWith(1009)
 }
 
-// SR-16 for a row queued at a peer hub (review M-3): the peer cuts its dack
-// when this hub asks, so this hub keeps the dack it was given until got. A
-// status frame lost with the connection is recovered by /relay/status (and
-// by a new watch) after the peer's copy is gone; got, or the fetch by
-// /relay/status, cuts the kept dack to 10 minutes.
-func TestWatchViaHubKeepsTheDAckUntilGot(t *testing.T) {
-	peer := newPushHubAs(t, newHubIdentity(t), fastChannels)
-	h := newPushHub(t, fastChannels)
-	h.s.SetFederation(&fakeFed{peer: peer.aid, store: peer.store})
-	bob := peer.agent(t, "bob")
-	fetched := func() int64 { return time.Now().Add(aghub.DAckFetchedTTL + time.Minute).UnixMilli() }
-	done := func(t *testing.T) (aghub.Queued, []byte, []byte) {
-		q := peer.queue(t, bob, uniqueCT(8))
-		handle, dack := random(16), random(80)
-		if _, err := peer.store.StoreDAcks(bob.AID(), []aghub.AckItem{{ID: q.ID, Handle: handle, DAck: dack}}); err != nil {
-			t.Fatal(err)
-		}
-		return q, handle, dack
-	}
-	watch := func(t *testing.T, q aghub.Queued, handle []byte) *wsClient {
-		w := h.dialWatch(t)
-		w.send(map[string]any{"t": "watch", "via_hub": peer.aid,
-			"items": []map[string]any{{"rid": b64(q.RID), "handle": b64(handle)}}})
-		return w
-	}
-	status := func(t *testing.T, q aghub.Queued, handle []byte) aghub.RelayStatusResult {
-		b, _ := json.Marshal(aghub.RelayStatusRequest{Items: []aghub.RelayStatusItem{{RID: b64(q.RID), Handle: b64(handle), ViaHub: peer.aid}}})
-		req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/relay/status", bytes.NewReader(b))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-ANet-Wire", "3")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var out aghub.RelayStatusResponse
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != 200 || len(out.Items) != 1 {
-			t.Fatalf("/relay/status: %d %v", resp.StatusCode, err)
-		}
-		return out.Items[0]
-	}
-
-	t.Run("status frame lost", func(t *testing.T) {
-		q, handle, dack := done(t)
-		w := watch(t, q, handle)
-		if st := w.expect("status"); st.items()[0].str("dack") != b64(dack) {
-			t.Fatalf("%v", st)
-		}
-		// The connection dies before the node processes the frame; the
-		// peer's dack was cut at the ask and is gone 10 minutes later.
-		w.ws.CloseNow()
-		if exp, _ := peer.store.DAckExpForTest(handle); exp == 0 || exp > fetched() {
-			t.Fatalf("the peer's dack expires at %d", exp)
-		}
-		if err := peer.store.ExpireDAckForTest(handle); err != nil {
-			t.Fatal(err)
-		}
-		if exp, _ := h.store.DAckExpForTest(handle); exp < time.Now().Add(aghub.DAckTTL-time.Hour).UnixMilli() {
-			t.Fatalf("the kept dack expires at %d", exp)
-		}
-		// A new watch of the row answers from the kept dack, and so does
-		// /relay/status, which then cuts it.
-		w = watch(t, q, handle)
-		if st := w.expect("status"); st.items()[0].str("state") != "done" || st.items()[0].str("dack") != b64(dack) {
-			t.Fatalf("a new watch: %v", st)
-		}
-		w.ws.CloseNow()
-		if r := status(t, q, handle); r.State != "done" || r.DAck != b64(dack) {
-			t.Fatalf("/relay/status: %+v", r)
-		}
-		if exp, _ := h.store.DAckExpForTest(handle); exp == 0 || exp > fetched() {
-			t.Fatalf("after the fetch the kept dack expires at %d", exp)
-		}
-	})
-
-	t.Run("got cuts", func(t *testing.T) {
-		q, handle, _ := done(t)
-		w := watch(t, q, handle)
-		w.expect("status")
-		w.send(map[string]any{"t": "got", "rids": []string{b64(q.RID)}})
-		w.closedWith(4000)
-		if exp, _ := h.store.DAckExpForTest(handle); exp == 0 || exp > fetched() {
-			t.Fatalf("after got the kept dack expires at %d", exp)
-		}
-	})
-}
-
 // flakyFed is a fakeFed whose status asks fail while fail is set.
 type flakyFed struct {
 	fakeFed
@@ -492,5 +411,192 @@ func TestWatchViaHubLaterAskFails(t *testing.T) {
 	}
 	if fed.asked.Load() < 2 {
 		t.Fatalf("%d asks", fed.asked.Load())
+	}
+}
+
+// viaScene is a watching hub h with one delivery peer whose /fed/v3
+// relay-status answers from the peer's store (and cuts there, as a real
+// peer does), and a second delivery peer answered from the same store.
+type viaScene struct {
+	peer, h *pushHub
+	fed     *flakyFed
+	other   string
+	bob     *identity.Controller
+}
+
+func newViaScene(t *testing.T) *viaScene {
+	peer := newPushHubAs(t, newHubIdentity(t), fastChannels)
+	h := newPushHub(t, fastChannels)
+	other := newHubIdentity(t).AID
+	fed := &flakyFed{fakeFed: fakeFed{peer: peer.aid, store: peer.store, extra: other}}
+	h.s.SetFederation(fed)
+	return &viaScene{peer: peer, h: h, fed: fed, other: other, bob: peer.agent(t, "bob")}
+}
+
+// delivered queues a row for bob at the peer and acks it with a dack.
+func (v *viaScene) delivered(t *testing.T) (aghub.Queued, []byte, []byte) {
+	q := v.peer.queue(t, v.bob, uniqueCT(8))
+	handle, dack := random(16), random(80)
+	if _, err := v.peer.store.StoreDAcks(v.bob.AID(), []aghub.AckItem{{ID: q.ID, Handle: handle, DAck: dack}}); err != nil {
+		t.Fatal(err)
+	}
+	return q, handle, dack
+}
+
+func (v *viaScene) watch(t *testing.T, q aghub.Queued, handle []byte) *wsClient {
+	w := v.h.dialWatch(t)
+	w.send(map[string]any{"t": "watch", "via_hub": v.peer.aid,
+		"items": []map[string]any{{"rid": b64(q.RID), "handle": b64(handle)}}})
+	return w
+}
+
+// status is the sender's POST /relay/status at h for one item.
+func (v *viaScene) status(t *testing.T, q aghub.Queued, handle []byte, via string) aghub.RelayStatusResult {
+	b, _ := json.Marshal(aghub.RelayStatusRequest{Items: []aghub.RelayStatusItem{{RID: b64(q.RID), Handle: b64(handle), ViaHub: via}}})
+	req, _ := http.NewRequest(http.MethodPost, v.h.srv.URL+"/relay/status", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-ANet-Wire", "3")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out aghub.RelayStatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != 200 || len(out.Items) != 1 {
+		t.Fatalf("/relay/status: %d %v", resp.StatusCode, err)
+	}
+	return out.Items[0]
+}
+
+func within10Minutes(exp int64) bool {
+	return exp > 0 && exp <= time.Now().Add(aghub.DAckFetchedTTL+time.Minute).UnixMilli()
+}
+
+// Custody of a peer's dack (3.2, rev 5; review M-3): a watcher that
+// disconnects between the ask and got loses nothing. The peer cut its copy
+// at the ask and it is gone; two hours later a new watch and /relay/status
+// answer done from relay_dack_via without asking the peer, and the fetch
+// cuts the copy to 10 minutes. A local query and a query naming another
+// via_hub never return the copy. got cuts it to 10 minutes.
+func TestWatchViaHubCustody(t *testing.T) {
+	v := newViaScene(t)
+	q, handle, dack := v.delivered(t)
+	w := v.watch(t, q, handle)
+	if st := w.expect("status"); st.items()[0].str("state") != "done" || st.items()[0].str("dack") != b64(dack) {
+		t.Fatalf("%v", st)
+	}
+	w.ws.CloseNow() // the frame was lost with the connection: no got
+	if exp, _ := v.peer.store.DAckExpForTest(handle); !within10Minutes(exp) {
+		t.Fatalf("the peer's dack expires at %d, want within 10 minutes", exp)
+	}
+	if err := v.peer.store.ExpireDAckForTest(handle); err != nil {
+		t.Fatal(err)
+	}
+	if exp, _ := v.h.store.DAckViaExpForTest(handle, v.peer.aid); exp < time.Now().Add(aghub.DAckTTL-time.Minute).UnixMilli() {
+		t.Fatalf("the copy expires at %d, want in 7 days", exp)
+	}
+	if exp, _ := v.h.store.DAckExpForTest(handle); exp != 0 {
+		t.Fatal("the copy entered relay_dack")
+	}
+	if err := v.h.store.AgeDAckViaForTest(2 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	asked := v.fed.asked.Load()
+
+	w = v.watch(t, q, handle)
+	if st := w.expect("status"); st.items()[0].str("state") != "done" || st.items()[0].str("dack") != b64(dack) {
+		t.Fatalf("a new watch two hours later: %v", st)
+	}
+	w.ws.CloseNow()
+	if r := v.status(t, q, handle, ""); r.State != "unknown" {
+		t.Fatalf("a local query returned the copy: %+v", r)
+	}
+	if r := v.status(t, q, handle, v.other); r.State != "unknown" {
+		t.Fatalf("a query naming another via_hub returned the copy: %+v", r)
+	}
+	if r := v.status(t, q, handle, v.peer.aid); r.State != "done" || r.DAck != b64(dack) {
+		t.Fatalf("/relay/status two hours later: %+v", r)
+	}
+	// Only the query naming the other via_hub asked; the new watch and
+	// /relay/status answered from the copy.
+	if n := v.fed.asked.Load() - asked; n != 1 {
+		t.Fatalf("the peer was asked %d times, want 1", n)
+	}
+	if exp, _ := v.h.store.DAckViaExpForTest(handle, v.peer.aid); !within10Minutes(exp) {
+		t.Fatalf("after the fetch the copy expires at %d", exp)
+	}
+
+	// got cuts the copy.
+	q2, handle2, _ := v.delivered(t)
+	w = v.watch(t, q2, handle2)
+	w.expect("status")
+	if exp, _ := v.h.store.DAckViaExpForTest(handle2, v.peer.aid); within10Minutes(exp) {
+		t.Fatal("the pushed status shortened the copy")
+	}
+	w.send(map[string]any{"t": "got", "rids": []string{b64(q2.RID)}})
+	w.closedWith(4000)
+	if exp, _ := v.h.store.DAckViaExpForTest(handle2, v.peer.aid); !within10Minutes(exp) {
+		t.Fatalf("after got the copy expires at %d", exp)
+	}
+}
+
+// A failed commit of the copy sends no done: on the first ask the watch
+// closes 4503 without a status; on a later ask the watch stays and the next
+// ask after the store recovers pushes done (3.2, rev 5).
+func TestWatchViaHubFailedSaveSendsNoDone(t *testing.T) {
+	v := newViaScene(t)
+	if err := v.h.store.FailDAckViaSavesForTest(true); err != nil {
+		t.Fatal(err)
+	}
+	q, handle, _ := v.delivered(t)
+	w := v.watch(t, q, handle)
+	w.closedWith(4503)
+
+	q2 := v.peer.queue(t, v.bob, uniqueCT(8))
+	handle2, dack2 := random(16), random(80)
+	w = v.watch(t, q2, handle2)
+	if st := w.expect("status"); st.items()[0].str("state") != "queued" {
+		t.Fatalf("%v", st)
+	}
+	if _, err := v.peer.store.StoreDAcks(v.bob.AID(), []aghub.AckItem{{ID: q2.ID, Handle: handle2, DAck: dack2}}); err != nil {
+		t.Fatal(err)
+	}
+	v.h.s.PeerRowsGone([][]byte{q2.RID})
+	w.quiet(300 * time.Millisecond)
+	if err := v.h.store.FailDAckViaSavesForTest(false); err != nil {
+		t.Fatal(err)
+	}
+	v.h.s.PeerRowsGone([][]byte{q2.RID})
+	f, err := w.readWithin(2 * time.Second)
+	if err != nil || f.items()[0].str("state") != "done" || f.items()[0].str("dack") != b64(dack2) {
+		t.Fatalf("after the store recovered: %v %v", f, err)
+	}
+	if n, _ := v.h.store.DAckViaRowsForTest(v.peer.aid); n != 1 {
+		t.Fatalf("%d copies kept, want 1", n)
+	}
+}
+
+// A copy ends with its 7 days: then the peer is asked again, and the
+// janitor's purge deletes it.
+func TestWatchViaHubCopyExpires(t *testing.T) {
+	v := newViaScene(t)
+	q, handle, _ := v.delivered(t)
+	w := v.watch(t, q, handle)
+	w.expect("status")
+	w.ws.CloseNow()
+	if err := v.peer.store.ExpireDAckForTest(handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.h.store.AgeDAckViaForTest(aghub.DAckTTL + time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if r := v.status(t, q, handle, v.peer.aid); r.State != "unknown" {
+		t.Fatalf("after 7 days: %+v", r)
+	}
+	if _, err := v.h.store.PurgeExpiredDAcks(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := v.h.store.DAckViaRowsForTest(""); n != 0 {
+		t.Fatalf("%d copies after the purge", n)
 	}
 }

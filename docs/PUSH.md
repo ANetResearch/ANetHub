@@ -113,11 +113,18 @@ A sender's anonymous side opens one watch per row instead of polling `POST /rela
   through its federation event channel that the row left its mailbox. A `via_hub` that is not a delivery
   peer of this hub is answered `unknown`. If the first ask at the peer fails, the hub closes the watch with
   4503 without a status, and the node checks the row with `POST /relay/status`.
-- The peer answers `/fed/v3/relay-status` as before and cuts its own stored confirmation when asked. The
-  hub answering the watch therefore keeps the confirmation the peer gave it (handle, confirmation and
-  expiry only) for seven days, until `got` cuts it to ten minutes. A later `POST /relay/status` with the
-  same `via_hub`, or a new watch of the row, is answered from it when the peer no longer holds the
-  confirmation; `/relay/status` then cuts it to ten minutes.
+- Custody of a peer's confirmation. The peer answers `/fed/v3/relay-status` as before and cuts its own
+  stored confirmation when asked. Before it pushes `done`, the hub answering the watch commits the
+  confirmation the peer gave to the table `relay_dack_via` (handle, peer hub, confirmation and expiry
+  only; seven days; insert only, so a later answer of the peer never replaces a kept copy). If the commit
+  fails, no `done` is sent and the ask counts as failed. `got` cuts the copy to ten minutes. A
+  `POST /relay/status` naming the same `via_hub`, or a new watch of the row, is answered from the copy
+  without asking the peer; `/relay/status` then cuts it to ten minutes. A query for a row of this hub,
+  or naming another `via_hub`, never reads the copy. Each peer hub has a quota of 100,000 copies; past it
+  the copies of that peer that expire first are deleted, and only those, so a peer cannot displace
+  another peer's copies or a confirmation of this hub; the evictions are counted per peer hub
+  (`Store.DAckViaEvictions`). The copies are purged with the stored confirmations, are in no backup, and
+  a restored hub starts without them.
 - Frames are limited to 64 KiB in each direction.
 
 ## Long poll: `POST /relay/poll` with `wait_ms`

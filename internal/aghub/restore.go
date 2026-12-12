@@ -603,7 +603,7 @@ var ErrBackupTooNew = errors.New("hub: the backup was written by a newer anet-hu
 // so a restored hub holds what a backup holds, whatever copy it came from: no
 // envelope a sender has since been told was delivered, no notice signed
 // before the copy was made.
-var restoreCleared = []string{"relay_message", "relay_redelivery", "dereg_event", "relay_dack", "notice_cache"}
+var restoreCleared = []string{"relay_message", "relay_redelivery", "dereg_event", "relay_dack", "relay_dack_via", "notice_cache"}
 
 // RestoreResult is what Restore did.
 type RestoreResult struct {

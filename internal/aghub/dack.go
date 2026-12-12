@@ -248,7 +248,16 @@ func (s *Store) PurgeExpiredDAcks(now time.Time) (int, error) {
 	if s.dack.known {
 		s.dack.rows = max(0, s.dack.rows-n)
 	}
-	return int(n), nil
+	// The copies of peers' dacks (peer_dack.go) are purged with them.
+	res, err = s.db.Exec(`DELETE FROM relay_dack_via WHERE exp <= ?`, now.UnixMilli())
+	if err != nil {
+		return int(n), err
+	}
+	nv, _ := res.RowsAffected()
+	if nv > 0 {
+		s.dackVia.rows = nil
+	}
+	return int(n + nv), nil
 }
 
 // StatusItem is one item of a status check: the rid the sender was given
@@ -262,8 +271,6 @@ type StatusItem struct {
 type StatusResult struct {
 	State string
 	DAck  []byte
-	// kept: the dack is this hub's copy of a peer's answer (peer_dack.go).
-	kept bool
 }
 
 // RelayStatus answers a status check item by item (DLV §2.4.3, DLV-H-4):
@@ -590,15 +597,17 @@ func (s *Server) answerStatus(ctx context.Context, w http.ResponseWriter, items 
 			return
 		}
 	case s.fed != nil && s.fed.IsDeliveryPeer(via):
+		// The copies a watch took into custody answer first, and are
+		// cut as RelayStatus cuts; the peer is asked for the rest
+		// (peer_dack.go).
 		var wait time.Duration
-		if results, wait = s.askPeerStatus(ctx, via, items); results == nil {
-			s.delivery.counters.statusPeerError.Add(1)
+		var err error
+		results, wait, err = s.viaStatus(ctx, via, items, true)
+		switch {
+		case errors.Is(err, errPeerNoAnswer):
 			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonHomeUnreachable, RetryAfter: wait, Error: sentenceStatusHomeDown})
 			return
-		}
-		// A dack a watch kept here answers what the peer no longer
-		// holds, and is cut on done like the peer's (SR-16).
-		if err := s.store.fetchPeerDAcks(items, results); err != nil {
+		case err != nil:
 			wire3.Internal(w, err)
 			return
 		}

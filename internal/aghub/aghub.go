@@ -175,6 +175,9 @@ type Store struct {
 	kids kidCache
 	// dack is the row count of relay_dack, once counted (dack.go).
 	dack dackState
+	// dackVia is the per-peer row counts and evictions of relay_dack_via
+	// (peer_dack.go), under mu.
+	dackVia dackViaState
 	// dirNotice, when a test sets it, gives the witness notice a directory
 	// entry carries instead of the notice cache (directory.go dirNoticeOf).
 	dirNotice func(q rowQuerier, aid string) ([]byte, error)
@@ -277,6 +280,10 @@ func Open(dir string) (*Store, error) {
 		bytes:    DefaultLimits().MailboxBytes,
 	}, bus: newMailBus(), seen: newSeenThrottle()}
 	if err := s.createSchema(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.ensureDAckVia(); err != nil {
 		db.Close()
 		return nil, err
 	}
