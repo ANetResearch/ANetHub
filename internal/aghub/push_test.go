@@ -114,6 +114,49 @@ func TestPushUpgradeRefusals(t *testing.T) {
 	}
 }
 
+// The refusals of 3.1.2 as amended in rev 5, in their order, on both
+// channels (review L-4): non-GET 404 not_found; wire 3 or none 426
+// wire_too_old; wire 5 400 wire_too_new; no upgrade or no subprotocol 400
+// bad_request, never 426.
+func TestChannelUpgradeRefusalsRev5(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	for _, path := range []string{aghub.PushPath, aghub.WatchPath} {
+		for _, tc := range []struct {
+			name, method, wire string
+			upgrade            bool
+			status             int
+			reason             string
+		}{
+			{"POST", http.MethodPost, "4", true, 404, "not_found"},
+			// On the API mux the wire contract answers every wire-3
+			// request to /v4/* first (7.4, the /v4/* row): 426.
+			{"POST wire 3", http.MethodPost, "3", true, 426, "wire_too_old"},
+			{"wire 3", http.MethodGet, "3", true, 426, "wire_too_old"},
+			{"no wire", http.MethodGet, "", true, 426, "wire_too_old"},
+			{"wire 5", http.MethodGet, "5", true, 400, "wire_too_new"},
+			{"no upgrade", http.MethodGet, "4", false, 400, "bad_request"},
+			{"no upgrade, wire 3", http.MethodGet, "3", false, 426, "wire_too_old"},
+		} {
+			t.Run(path+" "+tc.name, func(t *testing.T) {
+				req, _ := http.NewRequest(tc.method, h.srv.URL+path, nil)
+				if tc.wire != "" {
+					req.Header.Set("X-ANet-Wire", tc.wire)
+				}
+				if tc.upgrade {
+					req.Header.Set("Connection", "Upgrade")
+					req.Header.Set("Upgrade", "websocket")
+					req.Header.Set("Sec-WebSocket-Version", "13")
+					req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+				}
+				code, body, _ := send(t, req)
+				if code != tc.status || !bytes.Contains(body, []byte(`"`+tc.reason+`"`)) {
+					t.Fatalf("%d %s, want %d %s", code, body, tc.status, tc.reason)
+				}
+			})
+		}
+	}
+}
+
 // No valid sub within the deadline: closed 4401.
 func TestPushSubDeadline(t *testing.T) {
 	h := newPushHub(t, aghub.ChannelTimings{Tick: 20 * time.Millisecond, SubDeadline: 300 * time.Millisecond})
