@@ -342,16 +342,19 @@ func TestPushWindowAndLargeEnvelopes(t *testing.T) {
 	for _, it := range first.items()[1:] {
 		sent = append(sent, it.num("id"))
 	}
-	for {
-		f, err := p.readWithin(500 * time.Millisecond)
+	// Read until the window is full (a slow run under -race may pause
+	// between frames), then nothing more may come.
+	size := int64(len(testEnvelope(t, bob.AID(), make([]byte, ct))))
+	for int64(len(sent))*size+size <= 16<<20 {
+		f, err := p.readWithin(10 * time.Second)
 		if err != nil {
-			break
+			t.Fatalf("%d rows in flight, then %v", len(sent), err)
 		}
 		for _, it := range f.items() {
 			sent = append(sent, it.num("id"))
 		}
 	}
-	size := int64(len(testEnvelope(t, bob.AID(), make([]byte, ct))))
+	p.quiet(500 * time.Millisecond)
 	if inline := int64(len(sent)) * size; inline > 16<<20 || inline+size <= 16<<20 {
 		t.Fatalf("%d rows (%d bytes) in flight, want the 16 MiB window full", len(sent), inline)
 	}
