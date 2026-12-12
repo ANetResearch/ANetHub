@@ -94,8 +94,14 @@ func (p *peerWire) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	vs := resp.Header.Values(wire3.Header)
+	// A request of the wire-4 planes (/fed/v4, /v4; connectivity v2)
+	// declares wire 4, and its answer states wire 4.
+	want := strconv.Itoa(wire3.Version)
+	if req.Header.Get(wire3.Header) == strconv.Itoa(wire3.Version4) {
+		want = strconv.Itoa(wire3.Version4)
+	}
 	switch {
-	case len(vs) == 1 && vs[0] == strconv.Itoa(wire3.Version):
+	case len(vs) == 1 && vs[0] == want:
 		if stopped {
 			p.mu.Lock()
 			delete(p.stopped, origin)

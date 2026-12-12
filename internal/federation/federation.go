@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ANetResearch/ANetCore/identity"
@@ -64,7 +65,12 @@ type Config struct {
 	// every card it serves. A card without one tells a peer who exists
 	// and not where to reach them.
 	Home  string `json:"home"`
-	Peers []Peer `json:"peers"`
+	// Peers is the static peer table. In federation.json "peers" is either
+	// that table or the string "roster" (connectivity v2, 3.4.6), which
+	// sets RosterPeers: the peers are then every hub of the roster this hub
+	// holds other than itself, updated whenever a newer roster is held.
+	Peers       []Peer `json:"-"`
+	RosterPeers bool   `json:"-"`
 	// Witness controls whether this hub pins its peers' issuance chain
 	// heads. Absent means on.
 	//
@@ -84,7 +90,52 @@ type Config struct {
 
 // WitnessEnabled reports whether this hub pins its peers' chain heads.
 func (c Config) WitnessEnabled() bool {
-	return c.Witness != "off" && len(c.Peers) > 0
+	return c.Witness != "off" && (len(c.Peers) > 0 || c.RosterPeers)
+}
+
+// PeersRoster is the value of "peers" that takes the peers from the roster.
+const PeersRoster = "roster"
+
+// UnmarshalJSON reads federation.json: "peers" is an array of peers or the
+// string "roster".
+func (c *Config) UnmarshalJSON(b []byte) error {
+	type plain Config
+	var raw struct {
+		plain
+		Peers json.RawMessage `json:"peers"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*c = Config(raw.plain)
+	p := bytes.TrimSpace(raw.Peers)
+	switch {
+	case len(p) == 0 || string(p) == "null":
+	case p[0] == '"':
+		var v string
+		if err := json.Unmarshal(p, &v); err != nil || v != PeersRoster {
+			return fmt.Errorf("peers is a list of peers or %q", PeersRoster)
+		}
+		c.RosterPeers = true
+	default:
+		if err := json.Unmarshal(p, &c.Peers); err != nil {
+			return fmt.Errorf("peers: %w", err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON writes federation.json, "peers" as the table or "roster".
+func (c Config) MarshalJSON() ([]byte, error) {
+	type plain Config
+	out := struct {
+		plain
+		Peers any `json:"peers"`
+	}{plain: plain(c), Peers: c.Peers}
+	if c.RosterPeers {
+		out.Peers = PeersRoster
+	}
+	return json.Marshal(out)
 }
 
 // LoadConfig reads dir/federation.json (absent → off).
@@ -148,6 +199,25 @@ type Service struct {
 	clearing Clearing
 	// status answers the peers' status checks (relaystatus.go).
 	status DeliveryStatus
+
+	// peers is the peer table in force: cfg.Peers, or in roster mode the
+	// hubs of the held roster other than this one (gossip.go). Each value
+	// is never changed once stored, so a reader may keep it.
+	peers atomic.Pointer[[]Peer]
+	// roster is the roster state, in roster mode or whenever the hub holds
+	// a roster (gossip.go); nil without one.
+	roster *rosterMode
+	// events is the serving side of the event channel (events.go).
+	eventsOnce sync.Once
+	events     *eventsServer
+}
+
+// peerList is the peer table in force.
+func (s *Service) peerList() []Peer {
+	if p := s.peers.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // peerKELFetch serializes the fetches of one peer's KEL and remembers how
@@ -208,6 +278,8 @@ CREATE TABLE IF NOT EXISTS fed_cursor_v3 (peer_aid TEXT PRIMARY KEY, cursor INTE
 	s := &Service{cfg: cfg, id: id, db: db, now: time.Now,
 		a2aStreamStatus: map[string]int{}, kelFetches: map[string]*peerKELFetch{},
 		forks: map[string]PeerKELFork{}, bodies: newBodyBudget(fedBodyBudget)}
+	static := append([]Peer(nil), cfg.Peers...)
+	s.peers.Store(&static)
 	// Every request to a peer states the hub wire (core CORE-V1), and
 	// every answer of a peer is checked for it (peerwire.go).
 	s.wire = newPeerWire(wire3.Transport(nil), func() time.Time { return s.now() })
@@ -223,7 +295,7 @@ const defaultMaxEnvelope = 96 << 20
 func (s *Service) Close() error { return s.db.Close() }
 
 // Enabled reports whether delivery federation is on.
-func (s *Service) Enabled() bool { return s.cfg.Delivery != "off" && len(s.cfg.Peers) > 0 }
+func (s *Service) Enabled() bool { return s.cfg.Delivery != "off" && len(s.peerList()) > 0 }
 
 // PeerAIDs is the hubs this one is configured to talk to.
 //
@@ -235,8 +307,9 @@ func (s *Service) PeerAIDs() []string {
 	if !s.DiscoveryEnabled() && !s.Enabled() {
 		return nil
 	}
-	out := make([]string, 0, len(s.cfg.Peers))
-	for _, p := range s.cfg.Peers {
+	peers := s.peerList()
+	out := make([]string, 0, len(peers))
+	for _, p := range peers {
 		out = append(out, p.AID)
 	}
 	return out
@@ -252,9 +325,10 @@ func (s *Service) PeerEndpoint(aid string) string {
 }
 
 func (s *Service) peer(aid string) *Peer {
-	for i := range s.cfg.Peers {
-		if s.cfg.Peers[i].AID == aid {
-			return &s.cfg.Peers[i]
+	peers := s.peerList()
+	for i := range peers {
+		if peers[i].AID == aid {
+			return &peers[i]
 		}
 	}
 	return nil
@@ -268,8 +342,9 @@ func (s *Service) DeliveryPeers() []string {
 	if !s.Enabled() {
 		return nil
 	}
-	out := make([]string, 0, len(s.cfg.Peers))
-	for _, p := range s.cfg.Peers {
+	peers := s.peerList()
+	out := make([]string, 0, len(peers))
+	for _, p := range peers {
 		out = append(out, p.AID)
 	}
 	return out
@@ -295,7 +370,7 @@ func (s *Service) DeliveryPeerAt(home string) string {
 		return ""
 	}
 	want := endpointKey(home)
-	for _, p := range s.cfg.Peers {
+	for _, p := range s.peerList() {
 		if endpointKey(p.Endpoint) == want {
 			return p.AID
 		}
@@ -533,6 +608,11 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /fed/v3/reviews", s.hFedReviewStream)
 	mux.HandleFunc("POST /fed/v3/settle", s.hSettle)
 	mux.HandleFunc("POST /fed/v3/clear", s.hClear)
+	// Federation v4 (connectivity v2, 3.4.4): the roster gossip, the event
+	// channel and the standby buckets.
+	mux.HandleFunc("GET /fed/v4/roster", s.hRoster)
+	mux.HandleFunc("GET "+EventsPath, s.hEvents)
+	mux.HandleFunc("POST "+StandbyPath, s.hStandbyBucket)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { wire3.Refuse(w, wire3.ReasonNotFound) })
 	return s.holdBodies(mux)
 }
@@ -582,7 +662,7 @@ const fullResyncEvery = 15
 
 // DiscoveryEnabled reports whether this hub publishes and pulls directories.
 func (s *Service) DiscoveryEnabled() bool {
-	return s.cfg.Discovery != "" && s.cfg.Discovery != "off" && len(s.cfg.Peers) > 0
+	return s.cfg.Discovery != "" && s.cfg.Discovery != "off" && len(s.peerList()) > 0
 }
 
 // hFedReviewStream serves GET /fed/v3/reviews?cursor=<c> (core §2.12.2,
@@ -657,8 +737,9 @@ func (s *Service) syncReviews(ctx context.Context) (admitted, refused int) {
 	if !s.DiscoveryEnabled() || s.dir == nil {
 		return 0, 0
 	}
-	for i := range s.cfg.Peers {
-		p := &s.cfg.Peers[i]
+	peers := s.peerList()
+	for i := range peers {
+		p := &peers[i]
 		cursor := s.peerReviewCursor(p.AID)
 		var out struct {
 			Cursor  int64             `json:"cursor"`
@@ -814,8 +895,9 @@ func (s *Service) WitnessOnce(ctx context.Context) (pinned int) {
 	if !s.cfg.WitnessEnabled() || s.witness == nil {
 		return 0
 	}
-	for i := range s.cfg.Peers {
-		p := &s.cfg.Peers[i]
+	peers := s.peerList()
+	for i := range peers {
+		p := &peers[i]
 		endpoint := strings.TrimSuffix(p.Endpoint, "/")
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/x402/issuance/head", nil)
 		if err != nil {

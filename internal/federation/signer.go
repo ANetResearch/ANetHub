@@ -60,6 +60,10 @@ type Request struct {
 	Header http.Header
 	// Body is nil for a request without one.
 	Body []byte
+	// do, when set, sends the signed request in place of the client: the
+	// WebSocket upgrade of the event channel (events.go), whose dialer
+	// takes the signed headers.
+	do func(*http.Request) (*http.Response, error)
 }
 
 // headerTSFloor carries a peer's floor in a ts_stale refusal (core
@@ -113,6 +117,9 @@ func (s *Signer) send(ctx context.Context, peerAID, action string, r Request) (*
 	req.Header.Set(relayauth.HeaderTS, strconv.FormatUint(ts, 10))
 	req.Header.Set(relayauth.HeaderSeq, strconv.FormatUint(seq, 10))
 	req.Header.Set(relayauth.HeaderSig, relayauth.EncodeSig(sig))
+	if r.do != nil {
+		return r.do(req)
+	}
 	return s.client.Do(req)
 }
 

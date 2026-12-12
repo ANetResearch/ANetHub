@@ -491,3 +491,17 @@ func (b *RosterBook) ImportIncoming() (bool, error) {
 	}
 	return b.Accept(signed, nil)
 }
+
+// RosterPeerEndpoint is the api URL the roster held in dir gives the hub
+// aid, "" when there is no held roster or it does not list aid. It reads
+// the files only (anet-hub clear, a separate process from the hub).
+func RosterPeerEndpoint(dir, aid string) (string, error) {
+	ks, _, err := loadRosterState(dir)
+	if err != nil || ks.Held == nil {
+		return "", err
+	}
+	if h := ks.Held.Hub(aid); h != nil {
+		return h.API, nil
+	}
+	return "", nil
+}

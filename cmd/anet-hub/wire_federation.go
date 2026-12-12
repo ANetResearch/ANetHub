@@ -15,6 +15,7 @@ import (
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
 	"github.com/ANetResearch/ANetHub/internal/federation"
+	"github.com/ANetResearch/ANetHub/internal/fedkeys"
 )
 
 func init() {
@@ -36,7 +37,26 @@ func init() {
 		// (sealed-sender §4.2.6), and a directory bucket merges the
 		// peers' answers (SSR-W19).
 		d.root.Handle("/fed/v3/", fed.Handler())
+		// Federation v4 (connectivity v2, 3.4.4, 3.4.6): the roster
+		// gossip, the event channel and the standby buckets.
+		d.root.Handle("/fed/v4/", fed.Handler())
 		fed.SetKernel(d.srv0)
+		// The roster of the data directory, under the federation keys
+		// compiled into this binary (internal/fedkeys). Every hub that
+		// holds a roster serves /v4/hubs and its own record; with
+		// "peers": "roster" the peers follow it.
+		if err := fed.EnableRoster(d.data, fedkeys.Keys(), fedkeys.Epoch); err != nil {
+			fed.Close()
+			return nil, err
+		}
+		d.srv0.SetHubDirectory(fed)
+		fed.SetOwnRecord(func() (federation.SignedRecord, bool) {
+			rec, sig, kel, ok := d.srv0.HubRecord()
+			return federation.SignedRecord{Record: rec, Sig: sig, KEL: kel}, ok
+		})
+		// Rows a peer forwarded that leave the mailbox are reported to it
+		// on its event channel (gone).
+		d.store.OnForwardedGone(fed.ForwardedGone)
 		// The settlement routes (/fed/v3/settle, /fed/v3/clear) are the
 		// kernel's ledger, asked by a peer that signed for it.
 		fed.SetClearing(d.srv0)
@@ -45,7 +65,11 @@ func init() {
 		// delivery confirmations.
 		fed.SetDeliveryStatus(d.srv0)
 		d.srv0.SetFederation(fed)
-		if fed.Enabled() {
+		switch {
+		case cfg.RosterPeers:
+			log.Printf("anet-hub federation: delivery=%s peers=roster (roster %d, %d peers)", cfg.Delivery,
+				fed.RosterSeq(), len(fed.PeerAIDs()))
+		case fed.Enabled():
 			log.Printf("anet-hub federation: delivery=%s peers=%d", cfg.Delivery, len(cfg.Peers))
 		}
 
@@ -90,7 +114,14 @@ func init() {
 		// record of itself.
 		fed.SetWitness(aghub.FedWitness{S: d.store})
 		ctx, cancel := context.WithCancel(context.Background())
-		if fed.Enabled() || fed.DiscoveryEnabled() {
+		// Published rosters are taken every minute; in roster mode the
+		// peers are asked for theirs every 10 minutes and the records
+		// fetched every hour, and one event channel is kept to each peer.
+		go fed.RunRosterGossip(ctx)
+		go fed.RunEvents(ctx, d.srv0.PeerRowsGone)
+		// Expired standby mailboxes are deleted with their rows.
+		go d.srv0.RunStandbyJanitor(ctx.Done(), time.Hour)
+		if fed.Enabled() || fed.DiscoveryEnabled() || cfg.RosterPeers {
 			// Each peer's key history is read every 10 minutes and its
 			// pin extended, never replaced (KEL H-15).
 			go fed.RunPeerKELSync(ctx)
@@ -100,7 +131,7 @@ func init() {
 			go syncLoop(ctx, fed)
 			if cfg.WitnessEnabled() {
 				go witnessLoop(ctx, fed)
-				log.Printf("anet-hub federation: witnessing %d peer(s)", len(cfg.Peers))
+				log.Printf("anet-hub federation: witnessing %d peer(s)", len(fed.PeerAIDs()))
 			}
 			log.Printf("anet-hub federation: discovery=%s home=%s", cfg.Discovery, cfg.Home)
 		}
