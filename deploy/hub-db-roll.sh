@@ -28,8 +28,10 @@
 # The other excluded tables matter only to the hub process that holds them:
 # dereg_event (a deregistration another process made, for the hub to drop the
 # AID's sessions; emptied at start, PAY-O2), relay_dack (delivery confirmations
-# waiting to be collected, hub-side, kept 7 days) and notice_cache (the witness
-# notices this hub signed, refreshed from the KELs every 10 minutes).
+# waiting to be collected, hub-side, kept 7 days), relay_dack_via (the copies of
+# peer hubs' confirmations a watch took into custody, kept 7 days) and
+# notice_cache (the witness notices this hub signed, refreshed from the KELs
+# every 10 minutes).
 # Backups keep everything else, in particular cap_revocation (the delivery
 # credentials owners revoked, so a restored hub still refuses them),
 # quota_override (the quotas the operator raised with anet-hub quota), and
@@ -82,7 +84,7 @@ command -v sqlite3 >/dev/null || { echo "hub-db-roll: sqlite3 is required" >&2; 
 
 # The tables whose rows no backup holds. A table that this hub's version
 # does not have yet is skipped.
-EXCLUDED_TABLES="relay_message relay_redelivery dereg_event relay_dack notice_cache"
+EXCLUDED_TABLES="relay_message relay_redelivery dereg_event relay_dack relay_dack_via notice_cache"
 
 # How long a backup is kept, in days (hub-payment-privacy PAY-L1).
 KEEP_DAYS=14
