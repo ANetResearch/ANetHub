@@ -205,7 +205,20 @@ func (s *Store) RelayQueued(to string, digest [32]byte) (rid []byte, ok bool, er
 //
 // Contact mail counts only against the whole mailbox: a full non-contact
 // share never keeps it out (SSR-H4, SI-14).
+//
+// A row it queued is published on the mailbox bus once committed (bus.go):
+// the push channel and the long poll of the recipient wake, and the event
+// sink is told the recipient.
 func (s *Store) RelayEnqueue(it RelayItem) (Queued, error) {
+	q, err := s.relayEnqueue(it)
+	if err == nil && !q.Duplicate {
+		s.bus.publishMail(it.To, q.ID)
+	}
+	return q, err
+}
+
+// relayEnqueue is RelayEnqueue without the publication.
+func (s *Store) relayEnqueue(it RelayItem) (Queued, error) {
 	if it.To == "" || len(it.Envelope) == 0 {
 		return Queued{}, fmt.Errorf("%w: a recipient and an envelope are required", ErrBadEnvelope)
 	}
@@ -588,42 +601,74 @@ func (s *Store) RelayAck(toAID string, ids []int64) (map[int64]bool, error) {
 	if len(ids) == 0 {
 		return map[int64]bool{}, nil
 	}
+	deleted, rids, err := s.relayAck(toAID, ids)
+	if err == nil {
+		s.bus.publishGone(rids)
+	}
+	return deleted, err
+}
+
+func (s *Store) relayAck(toAID string, ids []int64) (map[int64]bool, [][]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
-	deleted, err := relayAckTx(tx, toAID, ids)
+	deleted, rids, err := relayAckTx(tx, toAID, ids)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return deleted, tx.Commit()
+	return deleted, rids, tx.Commit()
 }
 
 // relayAckTx deletes, in tx, the rows of toAID's mailbox that ids name and
 // returns the ids it deleted: the rows this call took out of the mailbox,
-// and no other (DLV-H-3).
+// and no other (DLV-H-3); and their rids, for the mailbox bus.
 //
 // relay_message uses AUTOINCREMENT, so a deleted id is never reused: a
 // repeated ack for an id that was already deleted cannot remove a later
 // message.
-func relayAckTx(tx *sql.Tx, toAID string, ids []int64) (map[int64]bool, error) {
+func relayAckTx(tx *sql.Tx, toAID string, ids []int64) (map[int64]bool, [][]byte, error) {
 	deleted := map[int64]bool{}
+	var rids [][]byte
 	for _, id := range ids {
 		if deleted[id] {
 			continue
 		}
-		res, err := tx.Exec(`DELETE FROM relay_message WHERE id=? AND to_aid=?`, id, toAID)
-		if err != nil {
+		var rid []byte
+		switch err := tx.QueryRow(`DELETE FROM relay_message WHERE id=? AND to_aid=? RETURNING rid`, id, toAID).Scan(&rid); {
+		case errors.Is(err, sql.ErrNoRows):
+			continue
+		case err != nil:
+			return nil, nil, err
+		}
+		deleted[id] = true
+		rids = append(rids, rid)
+	}
+	return deleted, rids, nil
+}
+
+// deleteReturningRIDs runs a DELETE ... RETURNING rid on relay_message and
+// returns the rids of the rows it deleted.
+func deleteReturningRIDs(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, query string, args ...any) ([][]byte, error) {
+	rows, err := q.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var rids [][]byte
+	for rows.Next() {
+		var rid []byte
+		if err := rows.Scan(&rid); err != nil {
 			return nil, err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			deleted[id] = true
-		}
+		rids = append(rids, rid)
 	}
-	return deleted, nil
+	return rids, rows.Err()
 }
 
 // RelayPending counts the undelivered envelopes queued for toAID.
@@ -643,31 +688,31 @@ func (s *Store) PurgeExpiredRelay(ttl time.Duration, now time.Time) (int, error)
 		return 0, fmt.Errorf("hub: relay TTL must be positive")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	res, err := s.db.Exec(`DELETE FROM relay_message WHERE created_at < ?`,
+	rids, err := deleteReturningRIDs(s.db, `DELETE FROM relay_message WHERE created_at < ? RETURNING rid`,
 		now.Add(-ttl).UnixMilli())
 	if err != nil {
+		s.mu.Unlock()
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	if _, err := s.db.Exec(`DELETE FROM relay_redelivery WHERE window_start <= ?`,
-		now.Add(-RedeliveryWindow).UnixMilli()); err != nil {
-		return int(n), err
-	}
-	return int(n), nil
+	n := len(rids)
+	_, err = s.db.Exec(`DELETE FROM relay_redelivery WHERE window_start <= ?`,
+		now.Add(-RedeliveryWindow).UnixMilli())
+	s.mu.Unlock()
+	s.bus.publishGone(rids)
+	return n, err
 }
 
 // PurgeExpiredByExp deletes the envelopes whose outer exp has passed
 // (exp <= now) and returns how many. A row without an exp is not touched.
 func (s *Store) PurgeExpiredByExp(now time.Time) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	res, err := s.db.Exec(`DELETE FROM relay_message WHERE exp IS NOT NULL AND exp <= ?`, now.UnixMilli())
+	rids, err := deleteReturningRIDs(s.db, `DELETE FROM relay_message WHERE exp IS NOT NULL AND exp <= ? RETURNING rid`, now.UnixMilli())
+	s.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
+	s.bus.publishGone(rids)
+	return len(rids), nil
 }
 
 // relayTables are the wire-3 relay tables (core §2.16). The small columns

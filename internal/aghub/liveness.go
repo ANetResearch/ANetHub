@@ -3,6 +3,7 @@ package aghub
 import (
 	"database/sql"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/ANetResearch/ANetHub/internal/wire3"
@@ -17,7 +18,8 @@ import (
 // waits for a poll that is never coming. Nothing errors. The requester
 // waits.
 //
-// The signal is the poll. Not the registration, which is a claim made
+// The signal is collecting mail: a poll, a long poll or a push
+// subscription. Not the registration, which is a claim made
 // once and never re-examined; not a heartbeat endpoint, which is a second
 // thing that can be true while the first is false. A node that collects
 // its mail is a node that will do the work — that is the only liveness
@@ -31,14 +33,23 @@ import (
 // reported, not a sentence that gets carried out. Leaving stays the
 // agent's own signed act.
 
+// SeenEvery is how often, at most, this hub writes the liveness of an AID
+// that collects its mail by push subscription or long poll (connectivity
+// v2, 3.1.8 and 3.1.9): once at the subscription or the first long poll,
+// then at most once an hour while it keeps collecting. A node on the push
+// channel costs this hub no database write per poll, because it makes none.
+const SeenEvery = time.Hour
+
 // QuietAfter is how long without collecting mail before an agent is
 // reported as quiet.
 //
-// An hour, which is generous against the five-second default poll: a node
-// that has not asked for its mail in seven hundred poll intervals is not
-// having a bad minute. Short enough that a requester finds out before
+// SeenEvery and a margin: a subscribed node's liveness is written once an
+// hour (SeenEvery), at the first keep-alive tick after the hour is over, so
+// an agent that keeps its subscription never reads as quiet between two
+// writes. A node that polls (the ANet Card, at most every three minutes) is
+// written at every poll. Short enough that a requester finds out before
 // waiting all day for an answer.
-const QuietAfter = time.Hour
+const QuietAfter = SeenEvery + 10*time.Minute
 
 // AbandonedAfter is how long before an agent stops being listed by
 // default.
@@ -51,20 +62,88 @@ const QuietAfter = time.Hour
 // from being listed again.
 const AbandonedAfter = 30 * 24 * time.Hour
 
-// SeenPolling records that an agent collected its mail.
+// SeenPolling records that an agent collected its mail by a short poll
+// (POST /relay/poll without wait_ms), at every poll.
 //
 // Best-effort on purpose: a failure here must never fail the poll. The
 // agent is doing exactly the right thing and refusing to hand over its
 // mail because we could not write a timestamp would be an absurd trade.
 func (s *Store) SeenPolling(aid string) {
+	now := time.Now()
+	s.writeSeen(aid, now)
+	s.seen.wrote(aid, now)
+}
+
+// SeenSubscribed records that an agent collects its mail by a push
+// subscription or a long poll (POST /relay/poll with wait_ms): written at
+// most once per SeenEvery per AID (connectivity v2, 3.1.8, 3.1.9). The push
+// channel calls it at every accepted sub and at every keep-alive tick of a
+// subscription; only the first call of each hour writes. Liveness is still
+// published only to the hour (SSR-H18). It reports whether it wrote.
+func (s *Store) SeenSubscribed(aid string) bool {
+	now := time.Now()
+	if !s.seen.due(aid, now) {
+		return false
+	}
+	s.writeSeen(aid, now)
+	return true
+}
+
+// writeSeen writes aid's last_seen_at, best effort.
+func (s *Store) writeSeen(aid string, now time.Time) {
 	if _, err := s.db.Exec(
 		`UPDATE agent SET last_seen_at=? WHERE aid=?`,
-		time.Now().UTC().Format(time.RFC3339Nano), aid); err != nil {
-		// Not logged: a poll happens every few seconds per agent, and a
-		// broken column would produce a line per poll per agent. The
-		// symptom an operator would see is every agent reported quiet,
-		// which is loud enough.
+		now.UTC().Format(time.RFC3339Nano), aid); err != nil {
+		// Not logged: a broken column would produce a line per poll per
+		// agent. The symptom an operator would see is every agent
+		// reported quiet, which is loud enough.
 		_ = err
+	}
+}
+
+// seenThrottle is when this process last wrote each AID's liveness. It is
+// only memory: after a restart the first subscription of each AID writes.
+// An entry older than SeenEvery is useless (the next call writes anyway) and
+// is dropped by the sweep, so the map holds at most the AIDs that collected
+// mail in the last hour.
+type seenThrottle struct {
+	mu    sync.Mutex
+	at    map[string]time.Time
+	swept time.Time
+}
+
+func newSeenThrottle() *seenThrottle { return &seenThrottle{at: map[string]time.Time{}} }
+
+// due reports whether aid's liveness is to be written at now, and if so
+// records now as its last write.
+func (t *seenThrottle) due(aid string, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sweepLocked(now)
+	if last, ok := t.at[aid]; ok && now.Sub(last) < SeenEvery && !now.Before(last) {
+		return false
+	}
+	t.at[aid] = now
+	return true
+}
+
+// wrote records a write of aid's liveness at now.
+func (t *seenThrottle) wrote(aid string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sweepLocked(now)
+	t.at[aid] = now
+}
+
+func (t *seenThrottle) sweepLocked(now time.Time) {
+	if now.Sub(t.swept) < 10*time.Minute {
+		return
+	}
+	t.swept = now
+	for aid, at := range t.at {
+		if now.Sub(at) >= SeenEvery || now.Before(at) {
+			delete(t.at, aid)
+		}
 	}
 }
 

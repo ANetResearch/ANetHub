@@ -1,0 +1,65 @@
+package aghub
+
+import (
+	"database/sql"
+	"time"
+)
+
+// What the external tests of the push and watch channels may reach: their
+// timings, shortened so a test of a deadline does not wait for it, and the
+// bus's listeners. Nothing here exists outside tests.
+
+// ChannelTimings are the timings of the channels a test may shorten. A
+// zero field keeps its value.
+type ChannelTimings struct {
+	Heartbeat, Silence, Tick, SubDeadline, Coalesce, RedoEvery, NoticeEvery time.Duration
+	WatchLife, WatchRecheck, WriteTimeout                                   time.Duration
+}
+
+// SetChannelTimingsForTest replaces the timings of s's channels. Call it
+// before the first connection.
+func (s *Server) SetChannelTimingsForTest(t ChannelTimings) {
+	c := &s.chans.cfg
+	for _, f := range []struct {
+		dst *time.Duration
+		v   time.Duration
+	}{{&c.heartbeat, t.Heartbeat}, {&c.silence, t.Silence}, {&c.tick, t.Tick}, {&c.subDeadline, t.SubDeadline},
+		{&c.coalesce, t.Coalesce}, {&c.redoEvery, t.RedoEvery}, {&c.noticeEvery, t.NoticeEvery},
+		{&c.watchLife, t.WatchLife}, {&c.watchRecheck, t.WatchRecheck}, {&c.writeTimeout, t.WriteTimeout}} {
+		if f.v > 0 {
+			*f.dst = f.v
+		}
+	}
+}
+
+// BusListenersForTest counts the AIDs and rids the store's bus listens to.
+func (s *Store) BusListenersForTest() (aids, rids int) { return s.bus.listeners() }
+
+// PushRegistryCountForTest is the number of AIDs subscribed at s.
+func (s *Server) PushRegistryCountForTest() int { return s.chans.push.count() }
+
+// SeenThrottleForTest forgets when aid's liveness was last written.
+func (s *Store) SeenThrottleForgetForTest(aid string) {
+	s.seen.mu.Lock()
+	delete(s.seen.at, aid)
+	s.seen.mu.Unlock()
+}
+
+// AuthorityForTest is Authority of a URL string.
+func AuthorityForTest(raw string) (string, error) { return authorityOfURL(raw) }
+
+// DAckExpForTest is the exp (unix ms) of the stored confirmation of
+// handle, or 0 when none is stored.
+func (s *Store) DAckExpForTest(handle []byte) (int64, error) {
+	var exp int64
+	err := s.db.QueryRow(`SELECT exp FROM relay_dack WHERE handle=?`, handle).Scan(&exp)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return exp, err
+}
+
+// PublishGoneForTest publishes on the bus that the rows rids left their
+// mailbox, as the federation event channel (package H2) does for rows
+// queued at a peer.
+func (s *Store) PublishGoneForTest(rids ...[]byte) { s.bus.publishGone(rids) }

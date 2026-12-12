@@ -131,10 +131,21 @@ func (d *dackState) bound() int64 {
 // of a later item naming the same row: one deleted row is at most one
 // stored confirmation. Then, past MaxDAckRows, the rows that expire first
 // are evicted.
+//
+// The rids of the deleted rows are published on the mailbox bus once the
+// transaction has committed (bus.go): a watch of one of them answers done.
 func (s *Store) StoreDAcks(toAID string, items []AckItem) (AckResult, error) {
 	if len(items) == 0 {
 		return AckResult{}, nil
 	}
+	res, rids, err := s.storeDAcks(toAID, items)
+	if err == nil {
+		s.bus.publishGone(rids)
+	}
+	return res, err
+}
+
+func (s *Store) storeDAcks(toAID string, items []AckItem) (AckResult, [][]byte, error) {
 	ids := make([]int64, len(items))
 	for i, it := range items {
 		ids[i] = it.ID
@@ -143,12 +154,12 @@ func (s *Store) StoreDAcks(toAID string, items []AckItem) (AckResult, error) {
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return AckResult{}, err
+		return AckResult{}, nil, err
 	}
 	defer tx.Rollback()
-	deleted, err := relayAckTx(tx, toAID, ids)
+	deleted, rids, err := relayAckTx(tx, toAID, ids)
 	if err != nil {
-		return AckResult{}, err
+		return AckResult{}, nil, err
 	}
 	res := AckResult{Acked: len(deleted)}
 	exp := s.now().Add(DAckTTL).UnixMilli()
@@ -163,15 +174,15 @@ func (s *Store) StoreDAcks(toAID string, items []AckItem) (AckResult, error) {
 			continue
 		}
 		if len(it.Handle) != seal.HandleLen || len(it.DAck) != seal.DAckLen {
-			return AckResult{}, fmt.Errorf("hub: a delivery confirmation of %d and %d bytes", len(it.Handle), len(it.DAck))
+			return AckResult{}, nil, fmt.Errorf("hub: a delivery confirmation of %d and %d bytes", len(it.Handle), len(it.DAck))
 		}
 		up, err := tx.Exec(`UPDATE relay_dack SET dack=?, exp=? WHERE handle=?`, it.DAck, exp, it.Handle)
 		if err != nil {
-			return AckResult{}, err
+			return AckResult{}, nil, err
 		}
 		if n, _ := up.RowsAffected(); n == 0 {
 			if _, err := tx.Exec(`INSERT INTO relay_dack(handle, dack, exp) VALUES(?,?,?)`, it.Handle, it.DAck, exp); err != nil {
-				return AckResult{}, err
+				return AckResult{}, nil, err
 			}
 			inserted++
 		}
@@ -179,15 +190,15 @@ func (s *Store) StoreDAcks(toAID string, items []AckItem) (AckResult, error) {
 	}
 	rows, evicted, err := s.boundDAcksTx(tx, inserted)
 	if err != nil {
-		return AckResult{}, err
+		return AckResult{}, nil, err
 	}
 	res.Evicted = int(evicted)
 	if err := tx.Commit(); err != nil {
 		s.dack.known = false
-		return AckResult{}, err
+		return AckResult{}, nil, err
 	}
 	s.dack.known, s.dack.rows = true, rows
-	return res, nil
+	return res, rids, nil
 }
 
 // boundDAcksTx keeps relay_dack within its bound once inserted rows were
@@ -260,6 +271,41 @@ type StatusResult struct {
 // same transaction. The answer depends on nothing else (P4): not on who
 // asks, not on the recipient of the row.
 func (s *Store) RelayStatus(items []StatusItem) ([]StatusResult, error) {
+	return s.relayStatus(items, true)
+}
+
+// RelayStatusPeek is RelayStatus without the cut: the watch channel's
+// answer, which never shortens a stored confirmation, since the frame that
+// carries it may be lost on a dying connection (SR-16). The node's got cuts
+// it (CutDAcks).
+func (s *Store) RelayStatusPeek(items []StatusItem) ([]StatusResult, error) {
+	return s.relayStatus(items, false)
+}
+
+// CutDAcks cuts what is left of the stored confirmation of each handle to
+// DAckFetchedTTL, as a status check answered done does: the watch
+// channel's got (SR-16).
+func (s *Store) CutDAcks(handles [][]byte) error {
+	if len(handles) == 0 {
+		return nil
+	}
+	fetched := s.now().UnixMilli() + DAckFetchedTTL.Milliseconds()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, h := range handles {
+		if _, err := tx.Exec(`UPDATE relay_dack SET exp=MIN(exp, ?) WHERE handle=?`, fetched, h); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) relayStatus(items []StatusItem, cutDone bool) ([]StatusResult, error) {
 	// Anonymous and unmetered per request, so the lookups run in a read
 	// transaction: a write transaction here would take the database write
 	// lock on every call and starve the relay (RT-SSRC-2). The cut of the
@@ -292,7 +338,7 @@ func (s *Store) RelayStatus(items []StatusItem) ([]StatusResult, error) {
 		case err != nil:
 			return nil, err
 		}
-		if exp > fetched {
+		if cutDone && exp > fetched {
 			cut = append(cut, it.Handle)
 		}
 		out[i] = StatusResult{State: RelayStatusDone, DAck: dack}

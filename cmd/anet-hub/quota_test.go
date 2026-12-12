@@ -141,9 +141,10 @@ func TestRemovedRelayFlagsRefuse(t *testing.T) {
 // to this list is a change to what an operator can tune; make it here on
 // purpose, and only with a sentence for each removed flag.
 var liveFlags = []string{
-	"addr", "data", "public-url",
+	"addr", "data", "mailbox-events", "public-url", "push-max", "push-max-proxied",
 	"register-burst", "register-rate", "relay-mailbox-bytes", "relay-mailbox-messages",
-	"relay-max-envelope", "relay-poll-budget", "relay-ttl", "version",
+	"relay-max-envelope", "relay-poll-budget", "relay-ttl", "relay-url", "version",
+	"watch-max", "watch-max-proxied",
 }
 
 // TestNoSealedSenderGlobalFlags (sealed-sender SSR-H21): the flag set of

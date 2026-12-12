@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ANetResearch/ANetHub/internal/wire3"
 	"github.com/ANetResearch/ANetHub/internal/wire3/wire3test"
 )
 
@@ -31,7 +32,10 @@ func TestTheServedHubSpeaksWire3(t *testing.T) {
 		{"POST", "/fed/v3/forward", "", 426, "wire_too_old"},
 		{"POST", "/tasks/claim", "", 426, "wire_too_old"},
 		{"POST", "/register", "", 426, "wire_too_old"},
-		{"GET", "/hub/identity", "4", 400, "wire_too_new"},
+		{"GET", "/hub/identity", "4", 200, ""},
+		{"GET", "/hub/identity", "5", 400, "wire_too_new"},
+		{"GET", "/v4/push", "3", 426, "wire_too_old"},
+		{"GET", "/v4/watch", "4", 400, "bad_request"},
 		{"POST", "/hub/identity", "3", 404, "not_found"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
@@ -45,7 +49,7 @@ func TestTheServedHubSpeaksWire3(t *testing.T) {
 			t.Errorf("%s: %d %s, want %d", where, rec.Code, rec.Body, tc.status)
 			continue
 		}
-		for _, p := range wire3test.Contract(rec.Code, rec.Header(), rec.Body.Bytes()) {
+		for _, p := range wire3test.ContractWire(wire3.AnswerWire(req), rec.Code, rec.Header(), rec.Body.Bytes()) {
 			t.Errorf("%s: %s", where, p)
 		}
 		var body map[string]any
@@ -53,8 +57,8 @@ func TestTheServedHubSpeaksWire3(t *testing.T) {
 		if tc.reason != "" && body["reason"] != tc.reason {
 			t.Errorf("%s: reason %v, want %s", where, body["reason"], tc.reason)
 		}
-		if tc.path == "/hub/identity" && tc.status == http.StatusOK && body["wire"] != float64(3) {
-			t.Errorf("/hub/identity does not state wire 3: %s", rec.Body)
+		if tc.path == "/hub/identity" && tc.status == http.StatusOK && body["wire"] != float64(wire3.AnswerWire(req)) {
+			t.Errorf("/hub/identity does not state the wire of its answer: %s", rec.Body)
 		}
 	}
 }

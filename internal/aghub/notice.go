@@ -180,6 +180,9 @@ func (s *Store) NoticeFor(aid string) (notice []byte, why string, err error) {
 	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
+	// A push subscription of aid carries the new notice on (3.1.5). The
+	// store's lock is still held: the bus only records and wakes.
+	s.bus.publishNotice(aid, notice)
 	return notice, "", nil
 }
 

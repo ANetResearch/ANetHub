@@ -91,7 +91,9 @@ func TestWire3JSONFields(t *testing.T) {
 		req("POST", "/relay/session", reflect.TypeFor[SessionRequest](), ""),
 		resp("POST", "/relay/session", reflect.TypeFor[SessionResponse](), ""),
 		resp("POST", "/relay/send", reflect.TypeFor[RelaySendResponse](), ""),
-		req("POST", "/relay/poll", reflect.TypeFor[RelayPollRequest](), ""),
+		// The registered request is wire 4's; RelayPollRequest is wire 3's,
+		// which has no wait_ms (connectivity v2, 7.4).
+		req("POST", "/relay/poll", reflect.TypeFor[RelayPollRequestV4](), ""),
 		resp("POST", "/relay/poll", reflect.TypeFor[RelayPollResponse](), ""),
 		req("POST", "/relay/ack", reflect.TypeFor[RelayAckRequest](), ""),
 		resp("POST", "/relay/ack", reflect.TypeFor[RelayAckResponse](), ""),
@@ -126,6 +128,25 @@ func TestWire3JSONFields(t *testing.T) {
 		resp("POST", "/fed/v3/relay-status", reflect.TypeFor[RelayStatusResponse](), ""),
 		resp("GET", "/fed/v3/reviews", reflect.TypeFor[FedReviewEntry](), ""),           // per entry
 		resp("GET", "/fed/v3/cards", reflect.TypeFor[federation.FedA2ACardEntry](), ""), // per entry
+		// Hub 0.4.0 routes that later work packages of connectivity v2 add.
+		req("POST", "/v4/mailbox/standby", nil, "standby mailboxes (3.3.6), a later hub work package"),
+		resp("POST", "/v4/mailbox/standby", nil, "standby mailboxes (3.3.6), a later hub work package"),
+		resp("POST", "/v4/mailbox/standby:leave", nil, "standby mailboxes (3.3.6), a later hub work package"),
+		req("POST", "/fed/v4/standby:bucket", nil, "standby mailboxes (3.3.6), a later hub work package"),
+		resp("POST", "/fed/v4/standby:bucket", nil, "standby mailboxes (3.3.6), a later hub work package"),
+		resp("GET", "/v4/hubs", nil, "the roster (3.4), a later hub work package"),
+		resp("GET", "/v4/hub/record", nil, "the roster (3.4), a later hub work package"),
+		resp("GET", "/v4/relays", nil, "relay access (4.3), a later hub work package"),
+		req("POST", "/fed/v4/peer-admit", nil, "relay access (4.3), a later hub work package"),
+		resp("POST", "/fed/v4/peer-admit", nil, "relay access (4.3), a later hub work package"),
+		req("POST", "/fed/v4/peer-ban", nil, "relay access (4.3), a later hub work package"),
+		resp("POST", "/fed/v4/peer-ban", nil, "relay access (4.3), a later hub work package"),
+		req("POST", "/v4/peer/tokens", nil, "relay access (4.3), a later hub work package"),
+		resp("POST", "/v4/peer/tokens", nil, "relay access (4.3), a later hub work package"),
+		req("POST", "/v4/peer/admit", nil, "relay access (4.3), a later hub work package"),
+		resp("POST", "/v4/peer/admit", nil, "relay access (4.3), a later hub work package"),
+		req("POST", "/v4/peer/withdraw", nil, "relay access (4.3), a later hub work package"),
+		resp("POST", "/v4/peer/withdraw", nil, "relay access (4.3), a later hub work package"),
 	}
 	covered := map[string]bool{}
 	for _, rw := range rows {

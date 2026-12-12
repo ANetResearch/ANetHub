@@ -24,6 +24,7 @@ import (
 	"github.com/ANetResearch/ANetCore/relayauth"
 	"github.com/ANetResearch/ANetCore/seal"
 
+	"github.com/ANetResearch/ANetHub/internal/wire3"
 	"github.com/ANetResearch/ANetHub/internal/wire3/wire3test"
 )
 
@@ -85,6 +86,9 @@ type stepCase struct {
 	debit bool
 	// unread: a refusal of steps 0 to 2, answered before the body is read.
 	unread bool
+	// answer is the wire the answer states: 3 unless the request declared
+	// wire 4 or newer.
+	answer int
 }
 
 // beforeTheBody marks cases that steps 0 to 2 refuse: they are answered
@@ -113,7 +117,11 @@ func runSteps(t *testing.T, cases []stepCase) {
 			if rec.Code != c.status || reasonOf(rec) != c.reason {
 				t.Fatalf("got %d %s, want %d %s", rec.Code, rec.Body, c.status, c.reason)
 			}
-			for _, p := range wire3test.Contract(rec.Code, rec.Header(), rec.Body.Bytes()) {
+			answer := c.answer
+			if answer == 0 {
+				answer = wire3.Version
+			}
+			for _, p := range wire3test.ContractWire(answer, rec.Code, rec.Header(), rec.Body.Bytes()) {
 				t.Error(p)
 			}
 			if n := sc.h.read.Load(); c.unread && n != 0 {
@@ -161,8 +169,8 @@ func TestRelaySendOrder_Step0(t *testing.T) {
 		{name: "wire 2", status: 426, reason: "wire_too_old", send: func(sc *relayScene) *httptest.ResponseRecorder {
 			return sc.send0(func(r *http.Request) { r.Header.Set(wireVersionHeader, "2") })
 		}},
-		{name: "wire 4", status: 400, reason: "wire_too_new", send: func(sc *relayScene) *httptest.ResponseRecorder {
-			return sc.send0(func(r *http.Request) { r.Header.Set(wireVersionHeader, "4") })
+		{name: "wire 5", status: 400, reason: "wire_too_new", answer: wire3.Version4, send: func(sc *relayScene) *httptest.ResponseRecorder {
+			return sc.send0(func(r *http.Request) { r.Header.Set(wireVersionHeader, "5") })
 		}},
 	}))
 }

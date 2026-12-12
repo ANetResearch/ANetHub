@@ -186,6 +186,12 @@ type Store struct {
 	// (restore.go).
 	quarantine quarantineState
 	hwm        hwmState
+	// bus tells the push channel, the long poll and the watch channel what
+	// changed in the mailboxes (bus.go).
+	bus *mailBus
+	// seen is when this process last wrote each AID's liveness for a
+	// long poll or a push subscription (liveness.go SeenSubscribed).
+	seen *seenThrottle
 }
 
 // kelHooks are the callbacks a Store runs after it stored new key events of
@@ -269,7 +275,7 @@ func Open(dir string) (*Store, error) {
 	s := &Store{dir: dir, db: db, quota: relayQuota{
 		messages: DefaultLimits().MailboxMessages,
 		bytes:    DefaultLimits().MailboxBytes,
-	}}
+	}, bus: newMailBus(), seen: newSeenThrottle()}
 	if err := s.createSchema(); err != nil {
 		db.Close()
 		return nil, err
