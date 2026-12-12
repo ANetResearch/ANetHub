@@ -64,7 +64,7 @@ type Config struct {
 	// Home is this hub's own public endpoint, sent as the routing hint on
 	// every card it serves. A card without one tells a peer who exists
 	// and not where to reach them.
-	Home  string `json:"home"`
+	Home string `json:"home"`
 	// Peers is the static peer table. In federation.json "peers" is either
 	// that table or the string "roster" (connectivity v2, 3.4.6), which
 	// sets RosterPeers: the peers are then every hub of the roster this hub

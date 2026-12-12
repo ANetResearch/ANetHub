@@ -41,9 +41,9 @@ import (
 	"github.com/ANetResearch/ANetCore/fedroster"
 
 	"github.com/ANetResearch/ANetHub/internal/federation"
-	"github.com/ANetResearch/ANetHub/internal/wire3"
 	"github.com/ANetResearch/ANetHub/internal/fedkeys"
 	"github.com/ANetResearch/ANetHub/internal/hubid"
+	"github.com/ANetResearch/ANetHub/internal/wire3"
 )
 
 func init() { subcommands["roster"] = runRoster }
