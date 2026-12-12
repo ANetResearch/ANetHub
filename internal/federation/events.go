@@ -162,6 +162,7 @@ func (s *Service) runEventsConn(ctx context.Context, ws *websocket.Conn, c *even
 	}
 	defer closeWith(websocket.StatusNormalClosure, "")
 	go func() {
+		errsLogged := 0
 		for {
 			_, msg, err := ws.Read(ctx)
 			if err != nil {
@@ -197,9 +198,13 @@ func (s *Service) runEventsConn(ctx context.Context, ws *websocket.Conn, c *even
 					onGone(rids)
 				}
 			case "err":
-				var f errFrame
-				_ = json.Unmarshal(msg, &f)
-				log.Printf("hub: federation: the event channel with %s reported %s", c.peer, f.Reason)
+				// Logged once per connection: a peer cannot fill the log.
+				if errsLogged == 0 {
+					var f errFrame
+					_ = json.Unmarshal(msg, &f)
+					log.Printf("hub: federation: the event channel with %s reported %s", c.peer, f.Reason)
+				}
+				errsLogged++
 			}
 		}
 	}()
