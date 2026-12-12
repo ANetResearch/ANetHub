@@ -162,3 +162,54 @@ func TestViaTableMigration(t *testing.T) {
 	h := randBytes(t, seal.HandleLen)
 	saveOne(t, s, peerA, h, randBytes(t, seal.DAckLen))
 }
+
+// At its quota a peer's copies are not counted again for each insert
+// (review F-1): the kept count is exact and used, and the table is counted
+// only when the count is unknown (first use, after a purge that deleted
+// rows). Within one peer the newest copies stay (review F-2: a party with
+// many genuine rows at an honest peer displaces only that peer's older
+// copies, as docs/PUSH.md states).
+func TestViaQuotaKeepsTheCount(t *testing.T) {
+	s := openTestStore(t)
+	s.dackVia.max = 5
+	var handles [][]byte
+	for i := 0; i < 50; i++ {
+		h := randBytes(t, seal.HandleLen)
+		handles = append(handles, h)
+		saveOne(t, s, peerA, h, randBytes(t, seal.DAckLen))
+	}
+	if s.dackVia.recounts != 1 {
+		t.Fatalf("the table was counted %d times for 50 inserts, want once", s.dackVia.recounts)
+	}
+	var n int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM relay_dack_via WHERE via_hub=?`, peerA).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 || s.dackVia.rows[peerA] != 5 {
+		t.Fatalf("%d rows, %d counted, want 5", n, s.dackVia.rows[peerA])
+	}
+	for _, h := range handles[45:] {
+		if c, _ := s.viaCopies(peerA, []StatusItem{{Handle: h}}); len(c) != 1 {
+			t.Fatal("a newest copy was evicted")
+		}
+	}
+	// A purge that deletes nothing keeps the count; one that deletes rows
+	// makes the next insert count again.
+	if _, err := s.PurgeExpiredDAcks(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	saveOne(t, s, peerA, randBytes(t, seal.HandleLen), randBytes(t, seal.DAckLen))
+	if s.dackVia.recounts != 1 {
+		t.Fatal("a purge that deleted nothing made the count unknown")
+	}
+	if _, err := s.db.Exec(`UPDATE relay_dack_via SET exp=1 WHERE rowid IN (SELECT rowid FROM relay_dack_via LIMIT 2)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PurgeExpiredDAcks(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	saveOne(t, s, peerA, randBytes(t, seal.HandleLen), randBytes(t, seal.DAckLen))
+	if s.dackVia.recounts != 2 || s.dackVia.rows[peerA] != 4 {
+		t.Fatalf("after a purge of 2: %d counts, %d rows, want 2 and 4", s.dackVia.recounts, s.dackVia.rows[peerA])
+	}
+}

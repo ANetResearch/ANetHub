@@ -43,11 +43,15 @@ const MaxDAckViaPerPeer = 100_000
 
 // dackViaState is what the store keeps in memory of relay_dack_via, under
 // Store.mu: the row count of each peer once counted (nil after a purge),
-// the evictions of each peer, and the quota a test lowers.
+// the evictions of each peer, the counts read from the table, and the quota
+// a test lowers. Only this process writes the table, and every write that
+// changes a peer's count (insert and eviction here, the purge) runs under
+// Store.mu, so a known count is exact.
 type dackViaState struct {
-	rows    map[string]int64
-	evicted map[string]int64
-	max     int64 // 0: MaxDAckViaPerPeer
+	rows     map[string]int64
+	evicted  map[string]int64
+	recounts int64
+	max      int64 // 0: MaxDAckViaPerPeer
 }
 
 func (d *dackViaState) quota() int64 {
@@ -253,23 +257,23 @@ func (s *Store) saveViaDAcks(via string, items []StatusItem, results []StatusRes
 // added in tx: what is over is deleted, via's copies that expire first
 // first, and no row of another peer. It returns via's rows left and how
 // many it deleted. The caller holds s.mu.
+//
+// The table is counted only when the count of via is not known (first use,
+// after a purge, after a failed commit); otherwise the kept count is used,
+// also at the quota (review F-1), so an insert and its eviction cost index
+// lookups through (via_hub, exp), not a count of the peer's rows.
 func (s *Store) boundViaTx(tx *sql.Tx, via string, inserted int64) (rows, evicted int64, err error) {
-	count := func() (int64, error) {
-		var n int64
-		err := tx.QueryRow(`SELECT COUNT(*) FROM relay_dack_via WHERE via_hub=?`, via).Scan(&n)
-		return n, err
-	}
 	if n, ok := s.dackVia.rows[via]; ok {
 		rows = n + inserted
-	} else if rows, err = count(); err != nil {
-		return 0, 0, err
+	} else {
+		s.dackVia.recounts++
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM relay_dack_via WHERE via_hub=?`, via).Scan(&rows); err != nil {
+			return 0, 0, err
+		}
 	}
 	quota := s.dackVia.quota()
 	if rows <= quota {
 		return rows, 0, nil
-	}
-	if rows, err = count(); err != nil || rows <= quota {
-		return rows, 0, err
 	}
 	res, err := tx.Exec(`DELETE FROM relay_dack_via WHERE rowid IN
 	                       (SELECT rowid FROM relay_dack_via WHERE via_hub=? ORDER BY exp, rowid LIMIT ?)`, via, rows-quota)
