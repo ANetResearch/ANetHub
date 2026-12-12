@@ -63,23 +63,24 @@ type channels struct {
 // chanConfig holds the timings of the channels. They are code constants;
 // tests shorten them.
 type chanConfig struct {
-	heartbeat    time.Duration // the hub's ping interval (hb, 25 s)
-	silence      time.Duration // a connection silent this long is closed 4408 (60 s)
-	tick         time.Duration // how often the silence, the notices and the liveness are looked at
-	subDeadline  time.Duration // hello to the first valid sub or the watch frame (10 s)
-	coalesce     time.Duration // rows committed within it go in one mail frame (50 ms)
-	redoEvery    time.Duration // the most often one AID's redo is taken (10 s)
-	noticeEvery  time.Duration // the longest between two notices of a subscription (30 min)
-	watchLife    time.Duration // a watch connection is closed 4000 after it (16 min)
-	watchRecheck time.Duration // how often a watch looks at its local rows again (60 s)
-	writeTimeout time.Duration // the longest one frame may take to write
+	heartbeat      time.Duration // the hub's ping interval (hb, 25 s)
+	silence        time.Duration // a connection silent this long is closed 4408 (60 s)
+	tick           time.Duration // how often the silence, the notices and the liveness are looked at
+	subDeadline    time.Duration // hello to the first valid sub or the watch frame (10 s)
+	coalesce       time.Duration // rows committed within it go in one mail frame (50 ms)
+	redoEvery      time.Duration // the most often one AID's redo is taken (10 s)
+	noticeEvery    time.Duration // the longest between two notices of a subscription (30 min)
+	noticeReqEvery time.Duration // the most often notice_req is answered per subscription (1 min)
+	watchLife      time.Duration // a watch connection is closed 4000 after it (16 min)
+	watchRecheck   time.Duration // how often a watch looks at its local rows again (60 s)
+	writeTimeout   time.Duration // the longest one frame may take to write
 }
 
 func defaultChanConfig() chanConfig {
 	return chanConfig{
 		heartbeat: PushHeartbeat, silence: PushSilence, tick: 5 * time.Second,
 		subDeadline: PushSubDeadline, coalesce: PushCoalesce, redoEvery: PushRedoEvery,
-		noticeEvery: PushNoticeEvery, watchLife: WatchLifetime, watchRecheck: time.Minute,
+		noticeEvery: PushNoticeEvery, noticeReqEvery: PushNoticeReqEvery, watchLife: WatchLifetime, watchRecheck: time.Minute,
 		writeTimeout: 30 * time.Second,
 	}
 }

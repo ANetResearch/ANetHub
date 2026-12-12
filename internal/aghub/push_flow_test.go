@@ -582,3 +582,67 @@ func TestPushNoticeEvery(t *testing.T) {
 		t.Fatalf("notice %v", n)
 	}
 }
+
+// ack, defer, unsub and notice_req share a token bucket per connection
+// (review M-1): past the burst a frame is answered err rate_limited and
+// not processed, and a node that keeps sending is closed 4429.
+func TestPushFrameRateLimit(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	bob, carol := h.agent(t, "bob"), h.agent(t, "carol")
+	p := h.dialPush(t)
+	p.subscribe(bob, 0)
+	frame := []byte(`{"t":"notice_req","aid":"` + carol.AID() + `"}`)
+	const n = aghub.PushFrameBurst + aghub.PushLimitedClose + 50
+	for i := 0; i < n; i++ {
+		if err := p.ws.Write(context.Background(), websocket.MessageText, frame); err != nil {
+			break
+		}
+	}
+	answered, limited := 0, 0
+	for {
+		f, err := p.readWithin(5 * time.Second)
+		if err != nil {
+			if got := websocket.CloseStatus(err); got != 4429 {
+				t.Fatalf("ended with %v, want close 4429", err)
+			}
+			break
+		}
+		switch f.str("reason") {
+		case "not_subscribed":
+			answered++
+		case "rate_limited":
+			limited++
+		default:
+			t.Fatalf("frame %v", f)
+		}
+	}
+	if answered < aghub.PushFrameBurst || answered > aghub.PushFrameBurst+30 || limited != aghub.PushLimitedClose-1 {
+		t.Fatalf("%d frames answered and %d refused before the close", answered, limited)
+	}
+}
+
+// notice_req is answered at most once a minute per subscription; an ack of
+// rows that are not queued answers acked 0 without changing anything.
+func TestPushNoticeReqRateAndEmptyAck(t *testing.T) {
+	h := newPushHub(t, fastChannels)
+	bob := h.agent(t, "bob")
+	p := h.dialPush(t)
+	p.subscribe(bob, 0)
+	p.send(map[string]any{"t": "notice_req", "aid": bob.AID()})
+	p.expect("notice")
+	p.send(map[string]any{"t": "notice_req", "aid": bob.AID()})
+	if e := p.expect("err"); e.str("reason") != "rate_limited" || e.str("aid") != bob.AID() {
+		t.Fatalf("a second notice_req: %v", e)
+	}
+	q := h.queue(t, bob, uniqueCT(8))
+	p.mailIDs(bob.AID(), 1)
+	if a := p.ack(bob.AID(), 4, q.ID+1000, q.ID+1001); a.num("acked") != 0 || a.num("stored") != 0 {
+		t.Fatalf("an ack of absent rows: %v", a)
+	}
+	if n, _ := h.store.RelayPending(bob.AID()); n != 1 {
+		t.Fatalf("%d rows queued, want 1", n)
+	}
+	if a := p.ack(bob.AID(), 5, q.ID); a.num("acked") != 1 {
+		t.Fatalf("an ack of the queued row: %v", a)
+	}
+}

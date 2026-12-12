@@ -13,7 +13,7 @@ import (
 // zero field keeps its value.
 type ChannelTimings struct {
 	Heartbeat, Silence, Tick, SubDeadline, Coalesce, RedoEvery, NoticeEvery time.Duration
-	WatchLife, WatchRecheck, WriteTimeout                                   time.Duration
+	WatchLife, WatchRecheck, WriteTimeout, NoticeReqEvery                   time.Duration
 }
 
 // SetChannelTimingsForTest replaces the timings of s's channels. Call it
@@ -25,7 +25,8 @@ func (s *Server) SetChannelTimingsForTest(t ChannelTimings) {
 		v   time.Duration
 	}{{&c.heartbeat, t.Heartbeat}, {&c.silence, t.Silence}, {&c.tick, t.Tick}, {&c.subDeadline, t.SubDeadline},
 		{&c.coalesce, t.Coalesce}, {&c.redoEvery, t.RedoEvery}, {&c.noticeEvery, t.NoticeEvery},
-		{&c.watchLife, t.WatchLife}, {&c.watchRecheck, t.WatchRecheck}, {&c.writeTimeout, t.WriteTimeout}} {
+		{&c.watchLife, t.WatchLife}, {&c.watchRecheck, t.WatchRecheck}, {&c.writeTimeout, t.WriteTimeout},
+		{&c.noticeReqEvery, t.NoticeReqEvery}} {
 		if f.v > 0 {
 			*f.dst = f.v
 		}

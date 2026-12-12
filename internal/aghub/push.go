@@ -92,6 +92,18 @@ const (
 	// PushNoticeEvery is the longest between two notice frames of one
 	// subscription (3.1.5, SR-12).
 	PushNoticeEvery = 30 * time.Minute
+	// PushFramesPerSecond and PushFrameBurst bound the ack, defer, unsub
+	// and notice_req frames of one connection (a token bucket): each may
+	// cost a write transaction or a key-history replay, and one subscribed
+	// identity must not keep the store's single writer busy. A frame over
+	// the bucket is answered err rate_limited and not processed; after
+	// PushLimitedClose such frames in a row the connection is closed 4429.
+	PushFramesPerSecond = 20
+	PushFrameBurst      = 200
+	PushLimitedClose    = 100
+	// PushNoticeReqEvery is the most often notice_req is answered for one
+	// subscription; the hub sends a new notice on its own anyway.
+	PushNoticeReqEvery = time.Minute
 	// pushReadLimit is the largest frame a node may send (1 MiB); a larger
 	// one closes the connection with 1009.
 	pushReadLimit = 1 << 20
@@ -295,6 +307,8 @@ type pushSub struct {
 	lastRedo   time.Time
 	noticeAt   time.Time
 	lastNotice []byte
+	// noticeReqAt is when notice_req was last answered.
+	noticeReqAt time.Time
 }
 
 // pushInbox is what other goroutines hand a connection's loop.
@@ -336,12 +350,17 @@ type pushConn struct {
 	subs        map[string]*pushSub
 	subTokens   float64
 	subTokensAt time.Time
-	lastPing    time.Time
-	deadline    *time.Timer
-	coalesce    *time.Timer
-	coalescing  bool
-	reading     bool // the reader runs
-	finishing   bool
+	// frameTokens is the bucket of PushFramesPerSecond; limitedRun counts
+	// the frames refused by it in a row.
+	frameTokens   float64
+	frameTokensAt time.Time
+	limitedRun    int
+	lastPing      time.Time
+	deadline      *time.Timer
+	coalesce      *time.Timer
+	coalescing    bool
+	reading       bool // the reader runs
+	finishing     bool
 
 	mu    sync.Mutex
 	wake  chan struct{}
@@ -509,6 +528,7 @@ func (c *pushConn) run() {
 	now := time.Now()
 	c.touch()
 	c.subTokensAt = now
+	c.frameTokens, c.frameTokensAt = PushFrameBurst, now
 	c.lastPing = now
 	hello := helloFrame{T: "hello", V: wire3.Version4, Hub: c.s.hubAID, Nonce: wire3.EncodeB64URL(c.nonce),
 		TS: uint64(now.UnixMilli()), InlineMax: PushInlineMax, HB: int(cfg.heartbeat / time.Second)}
@@ -631,6 +651,18 @@ func (c *pushConn) onMessage(m wsMessage) error {
 		return c.badFrame()
 	}
 	switch t {
+	case "ack", "defer", "unsub", "notice_req":
+		if !c.takeFrameToken(time.Now()) {
+			c.limitedRun++
+			if c.limitedRun >= PushLimitedClose {
+				c.close(closeLimited)
+				return errConnDone
+			}
+			return c.send(errFrame{T: "err", Reason: string(wire3.ReasonRateLimited)})
+		}
+		c.limitedRun = 0
+	}
+	switch t {
 	case "sub":
 		var f subFrame
 		if decodeFrame(m.data, &f) != nil {
@@ -673,9 +705,28 @@ func (c *pushConn) onMessage(m wsMessage) error {
 		if sub == nil {
 			return c.send(errFrame{T: "err", Reason: string(wire3.ReasonNotSubscribed), AID: *f.AID})
 		}
+		now := time.Now()
+		if !sub.noticeReqAt.IsZero() && now.Sub(sub.noticeReqAt) < c.ch.cfg.noticeReqEvery {
+			return c.send(errFrame{T: "err", Reason: string(wire3.ReasonRateLimited), AID: *f.AID})
+		}
+		sub.noticeReqAt = now
 		return c.sendNotice(sub, true)
 	}
 	return c.badFrame()
+}
+
+// takeFrameToken takes one token of the connection's frame bucket.
+func (c *pushConn) takeFrameToken(now time.Time) bool {
+	c.frameTokens += now.Sub(c.frameTokensAt).Seconds() * PushFramesPerSecond
+	c.frameTokensAt = now
+	if c.frameTokens > PushFrameBurst {
+		c.frameTokens = PushFrameBurst
+	}
+	if c.frameTokens < 1 {
+		return false
+	}
+	c.frameTokens--
+	return true
 }
 
 // takeSubToken takes one of the connection's sub frames per minute.
@@ -1039,7 +1090,13 @@ func (c *pushConn) onAck(f *ackFrame) error {
 	if bad >= 0 {
 		return c.send(errFrame{T: "err", Reason: string(wire3.ReasonBadAckItem), Ref: &ref, AID: aid, Item: &bad})
 	}
-	res, err := c.s.store.StoreDAcks(aid, items)
+	// An ack of rows none of which is queued changes nothing: answered
+	// after a read, without the store's write transaction.
+	var res AckResult
+	queued, err := c.s.store.anyQueued(aid, items)
+	if err == nil && queued {
+		res, err = c.s.store.StoreDAcks(aid, items)
+	}
 	if err != nil {
 		log.Printf("hub: push: an ack: %v", redactAIDs(err))
 		return c.send(errFrame{T: "err", Reason: string(wire3.ReasonInternal), Ref: &ref, AID: aid})
@@ -1223,4 +1280,20 @@ func (s *Store) pushPending(aid string, after int64) (int64, error) {
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM relay_message WHERE to_aid=? AND id>? AND (exp IS NULL OR exp>?)`,
 		aid, max(after, 0), s.now().UnixMilli()).Scan(&n)
 	return n, err
+}
+
+// anyQueued reports whether any of the rows items names is in aid's
+// mailbox: a read, so that an ack of rows that are not there costs no
+// write transaction.
+func (s *Store) anyQueued(aid string, items []AckItem) (bool, error) {
+	for _, it := range items {
+		var one int
+		switch err := s.db.QueryRow(`SELECT 1 FROM relay_message WHERE id=? AND to_aid=?`, it.ID, aid).Scan(&one); {
+		case err == nil:
+			return true, nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return false, err
+		}
+	}
+	return false, nil
 }

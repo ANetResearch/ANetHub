@@ -58,10 +58,13 @@ relaying hub's authority or AID, and the real hub refuses it.
 | Items per `mail` frame | 100 items or 1 MiB of inline bytes | `more: true` |
 | Envelope inline in `mail` | up to 262,144 bytes | Larger envelopes are announced without `env`; the node fetches them with `/relay/poll` |
 | `redo` per subscription | 1 per 10 seconds | `err` `rate_limited` |
+| `ack`, `defer`, `unsub` and `notice_req` frames per connection | 20 per second, burst 200 | `err` `rate_limited`, frame not processed; close 4429 after 100 such frames in a row |
+| `notice_req` per subscription | 1 per minute | `err` `rate_limited` |
 | Frame sent by a node | 1 MiB | Close 1009 |
 
 Rows committed within 50 milliseconds of each other are sent in one frame. `ack` has the semantics of
-`POST /relay/ack`, delivery confirmations included; an invalid item refuses the whole frame with
+`POST /relay/ack`, delivery confirmations included (an `ack` of rows none of which is queued is answered
+after a read, without a write transaction); an invalid item refuses the whole frame with
 `err` `bad_ack_item` and its index, and deletes nothing. When an AID is subscribed on a second
 connection, the newer subscription receives its mail and the older connection receives `moved`.
 
@@ -85,6 +88,7 @@ a number that is not an integer up to 2^53 - 1, or U+0000 in a string) is answer
 | 4400 | Bad frame |
 | 4401 | No valid `sub` within 10 seconds of `hello` |
 | 4408 | Silence beyond 60 seconds |
+| 4429 | Frames sent past the rate limit, persistently |
 | 4503 | The hub is shutting down (after `bye` `shutdown`) |
 
 ## Watch channel: `GET /v4/watch`
