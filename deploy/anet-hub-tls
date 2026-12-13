@@ -5,6 +5,11 @@
 # hand at install. certbot runs it after every renewal of any certificate on the host; it acts only
 # for the hub's own lineage.
 #
+# The hub must be able to traverse the parent directory: when /etc/anet-hub already exists with mode
+# 0700 (for example because it holds the operator console's root-only admin.env), set it to
+# root:anet-hub 0710 once by hand; the hub can then reach tls/ but cannot list the directory or read
+# admin.env. Otherwise the hub stops at start with "load the TLS certificate: permission denied".
+#
 # It copies live/<host>/fullchain.pem and privkey.pem to /etc/anet-hub/tls/ (owner root, group
 # anet-hub, mode 0640; the directory 0750), each through a temporary file renamed into place so that
 # the hub never reads half a file, and then runs `systemctl reload anet-hub`, which sends SIGHUP to the

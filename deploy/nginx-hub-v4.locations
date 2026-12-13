@@ -28,5 +28,20 @@ map $http_upgrade $anet_connection_upgrade {
 #        access_log off;
 #    }
 #
+# 3. Also inside the hub's server block for 443: the federation event channel between roster hubs
+#    (3.4.6). A peer hub dials wss://<this host>/fed/v4/events; location / does not pass the upgrade
+#    headers, so without this location every event channel is answered 426.
+#
+#    location = /fed/v4/events {
+#        proxy_pass http://127.0.0.1:8088;
+#        proxy_http_version 1.1;
+#        proxy_set_header Upgrade $http_upgrade;
+#        proxy_set_header Connection $anet_connection_upgrade;
+#        proxy_set_header X-Real-IP $remote_addr;
+#        proxy_read_timeout 90s;
+#        proxy_send_timeout 90s;
+#        access_log off;
+#    }
+#
 # The map gives a plain POST a normal Connection header and a WebSocket upgrade `upgrade` (SR-23). The
 # hub counts connections from the loopback peer against --push-max-proxied and --watch-max-proxied.
