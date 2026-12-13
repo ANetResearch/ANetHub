@@ -57,6 +57,9 @@ type hubFlags struct {
 	watchMax        *int
 	watchMaxProxied *int
 	mailboxEvents   *string
+	// The edge listener, the relay, QAD and relay admission (package H3,
+	// edge.go).
+	edge *edgeFlags
 }
 
 func defineFlags(fs *flag.FlagSet) *hubFlags {
@@ -105,6 +108,7 @@ func defineFlags(fs *flag.FlagSet) *hubFlags {
 	f.mailboxEvents = fs.String("mailbox-events", "",
 		"Unix datagram socket told the recipient of every queued envelope, for anet-push "+
 			"(e.g. unix:///run/anet-hub/events.sock); empty: none")
+	f.edge = defineEdgeFlags(fs)
 	return f
 }
 
@@ -254,6 +258,9 @@ func beforeServing(f *hubFlags, fs *flag.FlagSet, c *console) (code int, done bo
 	if fs.NArg() > 0 {
 		return runSubcommand(c, fs.Arg(0), *f.data, fs.Args()[1:]), true
 	}
+	if code, bad := checkEdgeFlags(f, c); bad { // edge.go
+		return code, true
+	}
 	return 0, false
 }
 
@@ -273,6 +280,9 @@ func main() {
 	if code, done := beforeServing(f, flag.CommandLine, c); done {
 		os.Exit(code)
 	}
+	// SIGHUP is caught from here on: a reload during start-up waits for
+	// the certificate instead of ending the hub (edge.go, review L-4).
+	catchHUP()
 
 	store, code := openStore(c, *f.data)
 	if store == nil {
@@ -362,6 +372,11 @@ func main() {
 	// H-11, D-26).
 	go store.RunNoticeRefresher(ctx)
 
+	// Relay admission and the edge listener (package H3, edge.go).
+	if err := startAdmission(ctx, f, srv0); err != nil {
+		log.Fatalf("anet-hub: relay admission: %v", err)
+	}
+
 	root := newRoot(hubID, srv0)
 	deps := &hubDeps{data: *f.data, store: store, hubID: hubID, srv0: srv0, root: root}
 	wired, closers, err := wireMounts(deps)
@@ -376,8 +391,16 @@ func main() {
 		names += " " + n
 	}
 	log.Printf("anet-hub modules:%s", names)
+	if err := srv0.SyncPeerBans(ctx); err != nil {
+		log.Fatalf("anet-hub: watching for relay bans: %v", err)
+	}
 
 	srv := newHTTPServer(*f.addr, hubHandler(root))
+	edgeSrv, err := startEdge(ctx, f, srv0)
+	if err != nil {
+		log.Fatalf("anet-hub: edge listener: %v", err)
+	}
+	go logEdgeCounters(ctx, srv0, edgeSrv, time.Hour)
 
 	go func() {
 		log.Printf("anet-hub %s (commit %s) listening on %s (data: %s)",
@@ -403,6 +426,9 @@ func main() {
 	ccancel()
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if edgeSrv != nil {
+		_ = edgeSrv.Shutdown(sctx)
+	}
 	_ = srv.Shutdown(sctx)
 }
 

@@ -860,3 +860,130 @@ func TestTheCleanupScriptRefusesToApplyWhileAServiceRuns(t *testing.T) {
 		t.Fatalf("exit %d, output %q; want a refusal naming the running service", code, out)
 	}
 }
+
+// The weekly backup copies the relay admission token master secret beside
+// it (connectivity v2, 9.3), mode 0600, and a copy goes when its backup
+// goes.
+func TestTheBackupCopiesTheTokenMasterSecret(t *testing.T) {
+	needSQLite3(t)
+	dir := t.TempDir()
+	store, err := aghub.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	secret, err := aghub.LoadPeerTokenMaster(filepath.Join(dir, aghub.PeerTokenKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "peer-token-backup-"+time.Now().AddDate(0, 0, -20).Format("20060102")+".key")
+	writeFile(t, old, "an old copy", 0o600)
+	out, code := runScript(t, []string{"HUB_DATA_DIR=" + dir, "FORCE_WEEKLY=1"}, "hub-db-roll.sh")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	day := time.Now().Format("20060102")
+	copyPath := filepath.Join(dir, "peer-token-backup-"+day+".key")
+	b, err := os.ReadFile(copyPath)
+	if err != nil || !bytes.Equal(b, secret) {
+		t.Fatalf("the copy: %v", err)
+	}
+	if fi, _ := os.Stat(copyPath); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the copy's mode is %v", fi.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "hub-backup-"+day+".db")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("the copy of a backup that is gone stayed")
+	}
+	// The backup itself keeps the published token keys.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "hub-backup-"+day+".db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name IN ('peer_token_pub','peer_token_spent','peer_admit')`).Scan(&n); err != nil || n != 3 {
+		t.Fatalf("admission tables in the backup: %d %v", n, err)
+	}
+}
+
+// The certbot deploy hook (connectivity v2, 9.3 item 2) copies the hub's
+// lineage to the hub's TLS directory, mode 0640, and reloads a running
+// hub; another lineage changes nothing; a missing file copies nothing.
+func TestTheCertificateHookCopiesAndReloads(t *testing.T) {
+	root := t.TempDir()
+	live := filepath.Join(root, "live", "hub.example")
+	dest := filepath.Join(root, "etc", "anet-hub", "tls")
+	writeFile(t, filepath.Join(live, "fullchain.pem"), "CHAIN-1", 0o644)
+	writeFile(t, filepath.Join(live, "privkey.pem"), "KEY-1", 0o600)
+	calls := filepath.Join(root, "systemctl.calls")
+	stub := t.TempDir()
+	writeFile(t, filepath.Join(stub, "systemctl"), "#!/bin/sh\necho \"$*\" >> "+calls+"\n[ \"$1\" = is-active ] && [ \"$FAKE_ACTIVE\" != 1 ] && exit 3\nexit 0\n", 0o755)
+	group := strconv.Itoa(os.Getgid())
+	env := []string{"PATH=" + stub + ":" + os.Getenv("PATH"), "ANET_HUB_TLS_HOST=hub.example", "ANET_HUB_TLS_LIVE=" + live,
+		"ANET_HUB_TLS_DIR=" + dest, "ANET_HUB_TLS_OWNER=" + strconv.Itoa(os.Getuid()), "ANET_HUB_TLS_GROUP=" + group}
+	run := func(extra ...string) (string, int) {
+		cmd := exec.Command("sh", "anet-hub-tls")
+		cmd.Env = append(append(os.Environ(), env...), extra...)
+		out, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return string(out), ee.ExitCode()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out), 0
+	}
+	if out, code := run("FAKE_ACTIVE=1"); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for f, want := range map[string]string{"fullchain.pem": "CHAIN-1", "privkey.pem": "KEY-1"} {
+		b, err := os.ReadFile(filepath.Join(dest, f))
+		if err != nil || string(b) != want {
+			t.Fatalf("%s: %q %v", f, b, err)
+		}
+		if fi, _ := os.Stat(filepath.Join(dest, f)); fi.Mode().Perm() != 0o640 {
+			t.Fatalf("%s mode %v", f, fi.Mode().Perm())
+		}
+	}
+	if fi, _ := os.Stat(dest); fi.Mode().Perm() != 0o750 {
+		t.Fatalf("directory mode %v", fi.Mode().Perm())
+	}
+	b, _ := os.ReadFile(calls)
+	if string(b) != "is-active --quiet anet-hub\nreload anet-hub\n" {
+		t.Fatalf("systemctl calls %q", b)
+	}
+	// Another lineage: nothing copied, nothing reloaded.
+	writeFile(t, filepath.Join(live, "fullchain.pem"), "CHAIN-2", 0o644)
+	if out, code := run("FAKE_ACTIVE=1", "RENEWED_LINEAGE="+filepath.Join(root, "live", "other.example")); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "fullchain.pem")); string(b) != "CHAIN-1" {
+		t.Fatal("another lineage's renewal changed the hub's certificate")
+	}
+	// The hub's lineage, the hub stopped: copied, not reloaded.
+	_ = os.Remove(calls)
+	if out, code := run("RENEWED_LINEAGE=" + live + "/"); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "fullchain.pem")); string(b) != "CHAIN-2" {
+		t.Fatal("the renewal was not copied")
+	}
+	if b, _ := os.ReadFile(calls); string(b) != "is-active --quiet anet-hub\n" {
+		t.Fatalf("a stopped hub: systemctl calls %q", b)
+	}
+	// A missing key: nothing copied, exit 1.
+	if err := os.Remove(filepath.Join(live, "privkey.pem")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(live, "fullchain.pem"), "CHAIN-3", 0o644)
+	if out, code := run(); code != 1 || !strings.Contains(out, "nothing was copied") {
+		t.Fatalf("a missing key: exit %d: %s", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "fullchain.pem")); string(b) != "CHAIN-2" {
+		t.Fatal("a half renewal was copied")
+	}
+}

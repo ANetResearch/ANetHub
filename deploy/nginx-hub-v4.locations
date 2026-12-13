@@ -1,0 +1,32 @@
+# The hub's /v4/ routes on 443 (connectivity v2, 9.3 item 4; D9): the push and watch WebSockets and
+# the plain wire-4 POSTs (relay admission tokens, admission, withdrawal, standby mailboxes), for nodes
+# that cannot reach the edge listener on 8443. deploy/nginx-hub.conf and nginx-hub.conf.example carry
+# both pieces already; this file is for a host whose hub site file is maintained by hand.
+#
+# Procedure, in the hub's own site file only: back it up (cp -p <site file> <site file>.bak-<date>),
+# add the two pieces below, run `nginx -t`, and only if it passes `systemctl reload nginx`; if it fails,
+# restore the backup. No other site and no global setting (worker_connections included) is changed.
+#
+# 1. At http level (outside every server block), unless an identical map already exists in the
+#    configuration (`nginx -T | grep connection_upgrade`), in which case that one is used:
+
+map $http_upgrade $anet_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# 2. Inside the hub's server block for 443, after `location /`:
+#
+#    location ^~ /v4/ {
+#        proxy_pass http://127.0.0.1:8088;
+#        proxy_http_version 1.1;
+#        proxy_set_header Upgrade $http_upgrade;
+#        proxy_set_header Connection $anet_connection_upgrade;
+#        proxy_set_header X-Real-IP $remote_addr;
+#        proxy_read_timeout 90s;
+#        proxy_send_timeout 90s;
+#        access_log off;
+#    }
+#
+# The map gives a plain POST a normal Connection header and a WebSocket upgrade `upgrade` (SR-23). The
+# hub counts connections from the loopback peer against --push-max-proxied and --watch-max-proxied.

@@ -221,6 +221,24 @@ func writeSecretFile(path string, b []byte) error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
+	return writeSecretFileIn(path, b)
+}
+
+// writeSecretFileKeepDir is writeSecretFile without changing the mode of
+// a directory that exists (H3 review L-7): the token master secret may be
+// placed with --peer-token-key in a directory other accounts or groups
+// need (/etc/anet-hub, beside tls/). A missing directory is made 0700.
+func writeSecretFileKeepDir(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return writeSecretFileIn(path, b)
+}
+
+// writeSecretFileIn is the durable write of writeSecretFile into an
+// existing directory: the file is created 0600.
+func writeSecretFileIn(path string, b []byte) error {
+	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err

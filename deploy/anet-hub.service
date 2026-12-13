@@ -10,12 +10,31 @@ Type=simple
 User=anet-hub
 Group=anet-hub
 WorkingDirectory=/opt/anet-hub
-# Loopback only: nginx terminates TLS and is the only public face (deploy/nginx-hub.conf).
+# The API listener is loopback only: nginx terminates TLS on 443 for it (deploy/nginx-hub.conf).
 # -public-url is stated as homeHub in /a2a/v1/agents and checked against the relay URL of admitted cards.
-ExecStart=/opt/anet-hub/bin/anet-hub --addr 127.0.0.1:8088 --data /opt/anet-hub/data --public-url https://hub.agentnetwork.org.cn
+# The edge listener (connectivity v2, 4.3.1 and 9.3; docs/RELAY.md) is the hub's own public face on
+# TCP 8443 (the relay, push and watch) with QAD on UDP 7842, both with the certificate the certbot
+# deploy hook copies to /etc/anet-hub/tls (deploy/anet-hub-tls); --relay-url is the relay URL the
+# roster states for this host. Both ports are unprivileged: no capability is needed. The relay
+# admission token master secret is made at the first start as peer-token.key in the data directory.
+# Another host changes --public-url and --relay-url.
+ExecStart=/opt/anet-hub/bin/anet-hub --addr 127.0.0.1:8088 --data /opt/anet-hub/data --public-url https://hub.agentnetwork.org.cn \
+    --edge-listen :8443 --edge-cert /etc/anet-hub/tls/fullchain.pem --edge-key /etc/anet-hub/tls/privkey.pem \
+    --relay-url https://hub.agentnetwork.org.cn:8443/ --qad-listen :7842 \
+    --mailbox-events unix:///run/anet-hub/events.sock
+# The certbot deploy hook runs `systemctl reload anet-hub`: SIGHUP to the main process only, which
+# reads the certificate files again; connections already established keep theirs.
+ExecReload=/bin/kill -HUP $MAINPID
+# /run/anet-hub holds the mailbox event socket of anet-push (docs/PUSH.md). The group anet-push is
+# given to it once anet-push is installed on the host (9.3 item 1).
+RuntimeDirectory=anet-hub
+RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=5
-LimitNOFILE=65535
+# Descriptors: the budgets held at once (--push-max 50,000, --watch-max 100,000,
+# --relay-max-clients 20,000) plus QAD, the API listener and the database. The edge listener
+# bounds its connections to this limit less 8,192 (docs/RELAY.md, Connection bounds).
+LimitNOFILE=262144
 UMask=0077
 # Sandbox: the hub writes only its data directory.
 NoNewPrivileges=yes

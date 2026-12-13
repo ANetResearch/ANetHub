@@ -210,6 +210,8 @@ type Service struct {
 	// events is the serving side of the event channel (events.go).
 	eventsOnce sync.Once
 	events     *eventsServer
+	// h3 is relay admission between hubs (package H3, peeradmit.go).
+	h3 fedH3
 }
 
 // peerList is the peer table in force.

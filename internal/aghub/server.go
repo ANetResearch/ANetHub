@@ -98,6 +98,9 @@ type Server struct {
 	// h2 is the hub record, the roster seam and the standby mailboxes
 	// (package H2, routes_h2.go).
 	h2 h2State
+	// admit is relay admission: the token keys, the admission table in
+	// memory and its hooks (package H3, routes_h3.go).
+	admit *admitState
 }
 
 // SetPeerEndpointResolver installs the federation hook for "where does
@@ -182,6 +185,7 @@ func NewServer(store *Store) *Server {
 	store.OnKELExtended(s.dropSessions)
 	s.chans = newChannels(s)
 	s.initH2()
+	s.admit = newAdmitState(store.now())
 	return s
 }
 
@@ -418,6 +422,7 @@ func (s *Server) Handler() http.Handler {
 	// Hub wire 4: the push and watch channels (routes_h1.go).
 	s.routesH1(mux)
 	s.routesH2(mux)
+	s.routesH3(mux)
 	// There is no guest mode (A2A-DESIGN §9 row guest mode). The hub used to
 	// relay a browser visitor's messages under a hub-held identity, which
 	// made it a plaintext endpoint of the conversation; /guest/* is not

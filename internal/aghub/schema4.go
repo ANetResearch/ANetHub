@@ -50,13 +50,17 @@ var schema4Tables = []string{
 	// Relay admission (4.3.2, 4.3.3; WP-H3). origin is 'local' or
 	// 'hub:<AID>'; exp is on a full hour; full_set marks the complete set a
 	// propagated row last arrived in (N-10). No AID, no admission time.
+	// peer_admit, peer_token_issued and peer_token_spent are WITHOUT ROWID
+	// (H3 review M-3, SR-5, N-4): rows are stored in key order, not in
+	// insertion order, so a copy of the database keeps neither the order in
+	// which AIDs drew tokens nor the order of redemptions.
 	`CREATE TABLE IF NOT EXISTS peer_admit (
 	   endpoint BLOB NOT NULL,
 	   origin TEXT NOT NULL,
 	   exp INTEGER NOT NULL,
 	   full_set BLOB NULL,
 	   PRIMARY KEY (endpoint, origin)
-	 )`,
+	 ) WITHOUT ROWID`,
 	// Tokens issued per AID and week: the count and the concatenated
 	// SHA-256 of the requests counted, at most 4 (N-6).
 	`CREATE TABLE IF NOT EXISTS peer_token_issued (
@@ -65,14 +69,14 @@ var schema4Tables = []string{
 	   n INTEGER NOT NULL,
 	   reqs BLOB NOT NULL,
 	   PRIMARY KEY (aid, kid)
-	 )`,
+	 ) WITHOUT ROWID`,
 	// Spent tokens, with the endpoint for an idempotent redemption (N-6).
 	`CREATE TABLE IF NOT EXISTS peer_token_spent (
 	   kid INTEGER NOT NULL,
 	   nonce BLOB NOT NULL,
 	   endpoint BLOB NOT NULL,
 	   PRIMARY KEY (kid, nonce)
-	 )`,
+	 ) WITHOUT ROWID`,
 	// Published token keys, never changed (N-3).
 	`CREATE TABLE IF NOT EXISTS peer_token_pub (
 	   kid INTEGER PRIMARY KEY,

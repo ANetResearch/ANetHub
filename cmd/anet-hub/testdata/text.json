@@ -271,6 +271,75 @@
       "en": "{path} was written by a newer anet-hub, which this version cannot restore, so nothing was changed; upgrade anet-hub and try again."
     },
     {
+      "key": "peer.banned",
+      "class": "I",
+      "exit": 0,
+      "zh": "已在本 hub 的中继上封禁端点 {value}，到 {time} 为止；运行中的 hub 会在几秒内自动断开它，并通知转来它的 hub。",
+      "en": "Banned the endpoint {value} at this hub's relay until {time}; the running hub ends its session and tells the hubs that passed it on, on its own, within seconds."
+    },
+    {
+      "key": "peer.issuance_banned",
+      "class": "I",
+      "exit": 0,
+      "zh": "{aid} 到 {time} 为止在本 hub 领不到中继准入令牌。",
+      "en": "{aid} obtains no relay admission tokens at this hub until {time}."
+    },
+    {
+      "key": "peer.report",
+      "class": "I",
+      "exit": 0,
+      "zh": "{peer} 报告封禁端点 {value}，到 {time} 为止。",
+      "en": "{peer} reports a ban of the endpoint {value} until {time}."
+    },
+    {
+      "key": "peer.reports_none",
+      "class": "I",
+      "exit": 0,
+      "zh": "没有其他 hub 的封禁报告。",
+      "en": "No other hub has reported a ban."
+    },
+    {
+      "key": "peer.bad_endpoint",
+      "class": "C",
+      "exit": 1,
+      "next_kind": "change_input",
+      "zh": "不是合法的端点 ID：{value}；请复制完整的 43 个字符的 base64url 值后重试。",
+      "en": "Not a valid endpoint ID: {value}; copy the whole 43-character base64url value and try again."
+    },
+    {
+      "key": "peer.bad_aid",
+      "class": "C",
+      "exit": 1,
+      "next_kind": "change_input",
+      "zh": "不是合法的 AID：{value}；请复制完整的 AID 后重试。",
+      "en": "Not a valid AID: {value}; copy the whole AID and try again."
+    },
+    {
+      "key": "peer.no_report",
+      "class": "C",
+      "exit": 1,
+      "next_kind": "command",
+      "next": "anet-hub peer reports",
+      "zh": "没有有效的报告提到端点 {value}，什么都没有改；请用 anet-hub peer reports 查看报告。",
+      "en": "No active report names the endpoint {value}, so nothing was changed; see the reports with anet-hub peer reports."
+    },
+    {
+      "key": "edge.needs_relay_url",
+      "class": "C",
+      "exit": 2,
+      "next_kind": "change_input",
+      "zh": "--edge-listen 需要 --relay-url（名册为本 hub 列出的中继 URL）；请加上后重新启动 anet-hub。",
+      "en": "--edge-listen needs --relay-url, the relay URL the roster lists for this hub; add it and start anet-hub again."
+    },
+    {
+      "key": "edge.qad_needs_edge",
+      "class": "C",
+      "exit": 2,
+      "next_kind": "change_input",
+      "zh": "--qad-listen 需要 --edge-listen；请加上 --edge-listen 后重新启动 anet-hub。",
+      "en": "--qad-listen needs --edge-listen; add --edge-listen and start anet-hub again."
+    },
+    {
       "key": "data.missing",
       "class": "C",
       "exit": 1,

@@ -41,10 +41,19 @@
 # Backups keep the restore quarantine's own tables (restore_state,
 # restore_released, kel_hwm) and the first verifications of payments
 # (x402_first_verify), like the ledger window's tables.
-# A backup is hub.db alone: nothing else of the data directory is copied, in
+# A backup is hub.db and, beside it, a copy of the relay admission token
+# master secret: nothing else of the data directory is copied, in
 # particular not keys/review_tag.key, the hub's review tag key, which a backup
 # must never hold (hub-payment-privacy PAY-L1), nor the kel_hwm file beside
 # hub.db, which is how a start tells an older copy of hub.db.
+# The token master secret (peer-token.key, connectivity v2 4.3.2 and 9.3) is
+# copied to peer-token-backup-<date>.key (mode 0600) with each weekly backup
+# and pruned with it: hub.db keeps the published token keys (peer_token_pub),
+# which only that secret derives, so a hub that lost its data directory needs
+# both. Each hub has its own secret; it is never copied to another hub, and
+# `anet-hub restore` leaves the hub's own peer-token.key in place. Every table
+# of relay admission stays in the backup: the spent tokens in particular, so a
+# restored hub does not take a token a second time.
 # Restoring: only with `anet-hub restore <backup>`, the hub stopped. It puts
 # the backup in place as hub.db and holds every agent's key confirmation
 # until its node sends a newer key history, or for 30 minutes after the hub
@@ -128,9 +137,13 @@ done
 
 # Sunday: rotating backup without relay rows (keep 2) + conditional VACUUM
 if [ "$(date +%u)" = "7" ] || [ "${FORCE_WEEKLY:-0}" = 1 ]; then
-    backup="$DATA_DIR/hub-backup-$(date +%Y%m%d).db"
+    # One date for the backup, its temporary copy and the copy of the token
+    # master secret, so that a run across midnight names them alike and the
+    # prune below keeps the key copy with its backup.
+    day=$(date +%Y%m%d)
+    backup="$DATA_DIR/hub-backup-$day.db"
     if [ ! -e "$backup" ]; then
-        tmp="$DATA_DIR/.hub-backup-$(date +%Y%m%d).tmp.db"
+        tmp="$DATA_DIR/.hub-backup-$day.tmp.db"
         rm -f -- "$tmp" "$tmp-journal" "$tmp-wal" "$tmp-shm"
         # The temporary copy still holds relay rows until the DELETE below
         # has run; it is removed on every exit path, including a failed
@@ -158,6 +171,12 @@ if [ "$(date +%u)" = "7" ] || [ "${FORCE_WEEKLY:-0}" = 1 ]; then
                 exit 1
             fi
         done
+        # The token master secret beside the backup (umask 077: mode 0600).
+        if [ -f "$DATA_DIR/peer-token.key" ]; then
+            keycopy="$DATA_DIR/peer-token-backup-$day.key"
+            (umask 077 && cp -- "$DATA_DIR/peer-token.key" "$keycopy.tmp" && chmod 0600 "$keycopy.tmp" && mv -f -- "$keycopy.tmp" "$keycopy")
+            log "token master secret copied beside the backup: $keycopy"
+        fi
         kept=$(sqlite3 "$backup" "SELECT (SELECT COUNT(*) FROM cap_revocation) || ' revocations, ' || (SELECT COUNT(*) FROM quota_override) || ' raised quotas';" 2>/dev/null || echo "no revocation or quota tables")
         log "weekly backup: $backup ($(stat -c %s "$backup" | awk '{printf "%dMB", $1/1024/1024}'), rows of ${excluded[*]} excluded; kept $kept)"
     fi
@@ -179,6 +198,19 @@ if [ "$(date +%u)" = "7" ] || [ "${FORCE_WEEKLY:-0}" = 1 ]; then
         log "VACUUM done"
     fi
 fi
+
+# A copy of the token master secret goes with its backup: one whose
+# hub-backup-<date>.db is gone (pruned for its age or by the rotation) is
+# removed.
+for keycopy in "$DATA_DIR"/peer-token-backup-*.key; do
+    [ -e "$keycopy" ] || continue
+    day=${keycopy##*/peer-token-backup-}
+    day=${day%.key}
+    if [ ! -e "$DATA_DIR/hub-backup-$day.db" ]; then
+        rm -f -- "$keycopy"
+        log "pruned the token master secret copy of a backup that is gone: $keycopy"
+    fi
+done
 
 size_after=$(stat -c %s "$DB")
 log "END db=$((size_after/1024/1024))MB (was $((size_before/1024/1024))MB)"

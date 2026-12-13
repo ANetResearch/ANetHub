@@ -35,6 +35,14 @@
 # rotate 14, compress), so nothing in it is older than 14 days. Do not add
 # an access_log, or a log_format with $remote_addr or $request/$request_uri.
 
+# The Connection header of the /v4/ location (connectivity v2, 9.3 item 4): a WebSocket upgrade
+# keeps `upgrade`, a plain POST gets `close` (SR-23). At http level; where an identical map already
+# exists in the configuration (`nginx -T | grep connection_upgrade`), that one is used instead.
+map $http_upgrade $anet_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 80;
     listen [::]:80;
@@ -80,5 +88,20 @@ server {
         # the caller as a failed delegation rather than a slow one.
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
+    }
+
+    # The wire-4 routes (/v4/push and /v4/watch WebSockets, relay admission, standby mailboxes) for
+    # nodes that cannot reach the edge listener on 8443 (connectivity v2, 9.3 item 4; D9). The hub
+    # counts these connections, from the loopback peer, against --push-max-proxied and
+    # --watch-max-proxied.
+    location ^~ /v4/ {
+        proxy_pass http://127.0.0.1:8088;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $anet_connection_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+        access_log off;
     }
 }

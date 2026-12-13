@@ -145,6 +145,10 @@ var liveFlags = []string{
 	"register-burst", "register-rate", "relay-mailbox-bytes", "relay-mailbox-messages",
 	"relay-max-envelope", "relay-poll-budget", "relay-ttl", "relay-url", "version",
 	"watch-max", "watch-max-proxied",
+	// The edge listener, the relay, QAD and relay admission (connectivity
+	// v2, 4.3.1; work package H3).
+	"edge-cert", "edge-key", "edge-listen", "peer-token-key", "qad-listen",
+	"relay-client-rate", "relay-inbound-rate", "relay-max-clients",
 }
 
 // TestNoSealedSenderGlobalFlags (sealed-sender SSR-H21): the flag set of
