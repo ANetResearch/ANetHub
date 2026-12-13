@@ -27,6 +27,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -48,8 +49,9 @@ import (
 
 func init() { subcommands["roster"] = runRoster }
 
-const rosterUse = "anet-hub roster keygen --out F [--backup F.enc] | next --from F [--out F] [--expires 30d] " +
-	"[--next-key K] [--add JSON] [--remove AID] | sign --key F ROSTER | verify --pub K ROSTER SIG | publish DIR"
+const rosterUse = "anet-hub roster keygen --out F [--backup F.enc] | restore-backup --from F.enc --out F | " +
+	"next --from F [--out F] [--expires 30d] [--next-key K | --keep-next-key] [--add JSON] [--remove AID] | " +
+	"sign --key F ROSTER | verify --pub K ROSTER SIG | publish DIR"
 
 func runRoster(c *console, data string, args []string) int {
 	if len(args) == 0 {
@@ -58,6 +60,8 @@ func runRoster(c *console, data string, args []string) int {
 	switch args[0] {
 	case "keygen":
 		return runRosterKeygen(c, args[1:])
+	case "restore-backup":
+		return runRosterRestoreBackup(c, args[1:])
 	case "next":
 		return runRosterNext(c, args[1:])
 	case "sign":
@@ -240,19 +244,37 @@ func sealFedKeyBackup(seed []byte, pub ed25519.PublicKey, passphrase []byte) ([]
 	return append(raw, '\n'), err
 }
 
-// errNotABackup is openFedKeyBackup's error for a file that is not one.
-var errNotABackup = errors.New("roster-backup-format")
+// errNotABackup is openFedKeyBackup's error for a file that is not one;
+// errBackupPassphrase for a passphrase that does not open it.
+var (
+	errNotABackup       = errors.New("roster-backup-format")
+	errBackupPassphrase = errors.New("roster-backup-passphrase")
+)
 
-// openFedKeyBackup recovers the seed of a backup file under passphrase.
+// maxBackupFile bounds the backup file read (it is a few hundred bytes).
+const maxBackupFile = 64 << 10
+
+// openFedKeyBackup recovers the seed of a backup file under passphrase and
+// checks it against the public key the file names. Only the parameters
+// keygen writes are accepted (scrypt N = 2^20, r = 8, p = 1, a 16-byte salt,
+// a sealed 32-byte seed): a damaged file cannot demand another cost
+// (review M-3).
 func openFedKeyBackup(raw, passphrase []byte) ([]byte, error) {
 	var b fedKeyBackup
-	if err := json.Unmarshal(raw, &b); err != nil || b.Format != fedKeyBackupFormat || b.KDF != "scrypt" {
+	if len(raw) > maxBackupFile {
+		return nil, errNotABackup
+	}
+	if err := json.Unmarshal(raw, &b); err != nil || b.Format != fedKeyBackupFormat || b.KDF != "scrypt" ||
+		b.N != backupScryptN || b.R != backupScryptR || b.P != backupScryptP {
 		return nil, errNotABackup
 	}
 	salt, err1 := wire3.DecodeB64URL("salt", b.Salt)
 	nonce, err2 := wire3.DecodeB64URL("nonce", b.Nonce)
 	sealed, err3 := wire3.DecodeB64URL("sealed", b.Sealed)
-	if err1 != nil || err2 != nil || err3 != nil || len(nonce) != chacha20poly1305.NonceSizeX {
+	pub, err4 := wire3.DecodeB64URL("pub", b.Pub)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || len(salt) != 16 ||
+		len(nonce) != chacha20poly1305.NonceSizeX || len(sealed) != ed25519.SeedSize+chacha20poly1305.Overhead ||
+		len(pub) != ed25519.PublicKeySize {
 		return nil, errNotABackup
 	}
 	key, err := scrypt.Key(passphrase, salt, b.N, b.R, b.P, chacha20poly1305.KeySize)
@@ -264,7 +286,86 @@ func openFedKeyBackup(raw, passphrase []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return aead.Open(nil, nonce, sealed, []byte(fedKeyBackupFormat))
+	seed, err := aead.Open(nil, nonce, sealed, []byte(fedKeyBackupFormat))
+	if err != nil {
+		return nil, errBackupPassphrase
+	}
+	if !ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey).Equal(ed25519.PublicKey(pub)) {
+		clear(seed)
+		return nil, errNotABackup
+	}
+	return seed, nil
+}
+
+// ---- restore-backup ----
+
+// runRosterRestoreBackup writes the federation key held in a backup that
+// keygen --backup wrote: the passphrase is read from the terminal, the key
+// file is created with mode 0600 and never over an existing file, and only
+// the public key and its fingerprint are printed (9.4 item 1).
+func runRosterRestoreBackup(c *console, args []string) int {
+	const use = "anet-hub roster restore-backup --from F.enc --out F"
+	fl, _ := newSubFlags("roster restore-backup", "")
+	from := fl.String("from", "", "the passphrase-encrypted copy keygen --backup wrote")
+	out := fl.String("out", "", "file for the 32-byte seed of the federation key (mode 0600)")
+	pos, err := parseArgs(fl, args)
+	if err != nil || len(pos) != 0 || *from == "" || *out == "" {
+		return c.usage(use)
+	}
+	if _, err := os.Lstat(*out); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return c.say("roster.keygen_exists", map[string]string{"path": *out})
+	}
+	raw, err := readSmallFile(*from, maxBackupFile)
+	if err != nil {
+		return c.say("roster.unreadable", map[string]string{"path": *from})
+	}
+	t, code := c.terminalFor("roster restore-backup")
+	if t == nil {
+		return code
+	}
+	passphrase, err := t.ReadSecret(c.text("roster.prompt.passphrase", nil))
+	t.Close()
+	if err != nil {
+		return c.fail(err)
+	}
+	defer clear(passphrase)
+	seed, err := openFedKeyBackup(raw, passphrase)
+	switch {
+	case errors.Is(err, errBackupPassphrase):
+		return c.say("roster.restore_passphrase", map[string]string{"path": *from})
+	case errors.Is(err, errNotABackup):
+		return c.say("roster.restore_not_backup", map[string]string{"path": *from})
+	case err != nil:
+		return c.fail(err)
+	}
+	defer clear(seed)
+	if err := writeNewFile(*out, seed); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return c.say("roster.keygen_exists", map[string]string{"path": *out})
+		}
+		return c.fail(err)
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	sum := sha256.Sum256(pub)
+	return c.say("roster.restore_ok", map[string]string{"path": *out,
+		"pub": base64.RawURLEncoding.EncodeToString(pub), "hash": hex.EncodeToString(sum[:])})
+}
+
+// readSmallFile reads name, refusing a file longer than limit.
+func readSmallFile(name string, limit int64) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, errNotABackup
+	}
+	return raw, nil
 }
 
 // ---- next ----
@@ -310,18 +411,19 @@ func (k *keepFlag) Set(v string) error { k.set, k.v = true, v; return nil }
 var rosterNow = time.Now
 
 func runRosterNext(c *console, args []string) int {
-	const use = "anet-hub roster next --from F [--out F] [--expires 30d] [--next-key K] [--add JSON] [--remove AID]"
+	const use = "anet-hub roster next --from F [--out F] [--expires 30d] [--next-key K | --keep-next-key] [--add JSON] [--remove AID]"
 	fs, _ := newSubFlags("roster next", "")
 	from := fs.String("from", "", "the roster to start from (the one held now)")
 	out := fs.String("out", "", "where to write the next roster (default: over --from)")
 	expires := fs.String("expires", "30d", "lifetime of the next roster, at most 30d")
 	var nextKey keepFlag
 	fs.Var(&nextKey, "next-key", `the next federation public key (base64url), or "" to name none`)
+	keepNext := fs.Bool("keep-next-key", false, "name the next key of --from again")
 	var adds, removes multiFlag
 	fs.Var(&adds, "add", "a hub entry to add, as one JSON object")
 	fs.Var(&removes, "remove", "the AID of a hub to remove")
 	pos, err := parseArgs(fs, args)
-	if err != nil || len(pos) != 0 || *from == "" {
+	if err != nil || len(pos) != 0 || *from == "" || nextKey.set && *keepNext {
 		return c.usage(use)
 	}
 	if *out == "" {
@@ -341,11 +443,16 @@ func runRosterNext(c *console, args []string) int {
 	}
 	now := uint64(rosterNow().UnixMilli())
 	next := rosterJSON{Format: fedroster.RosterFormat, Seq: cur.Seq + 1, Issued: now, Expires: now + uint64(life.Milliseconds())}
-	if cur.NextKey != nil {
-		next.NextKey = base64.RawURLEncoding.EncodeToString(cur.NextKey)
-	}
-	if nextKey.set {
+	// A next key named by --from is carried only when asked (review L-10):
+	// in the first roster signed by that key, carrying it would name a
+	// next key again that the owner did not choose.
+	switch {
+	case nextKey.set:
 		next.NextKey = nextKey.v
+	case cur.NextKey != nil && *keepNext:
+		next.NextKey = base64.RawURLEncoding.EncodeToString(cur.NextKey)
+	case cur.NextKey != nil:
+		return c.say("roster.next_key_choice", map[string]string{"path": *from})
 	}
 	gone := map[string]bool{}
 	for _, aid := range removes {

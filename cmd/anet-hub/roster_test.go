@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,6 +71,93 @@ func TestRosterKeygenWritesMode0600AndRefusesToOverwrite(t *testing.T) {
 	}
 	if again, _ := os.ReadFile(key); !bytes.Equal(again, seed) {
 		t.Error("keygen changed an existing key file")
+	}
+}
+
+// Review M-3: the backup written by keygen --backup is restored by
+// roster restore-backup to the same key: the passphrase only from the
+// terminal, the key file 0600 and never over an existing file, the seed in
+// no output; a wrong passphrase, a damaged file and other scrypt
+// parameters write nothing.
+func TestRosterRestoreBackupRoundTrip(t *testing.T) {
+	old := backupScryptN
+	backupScryptN = 1 << 10 // the production cost is N = 2^20 (1 GiB)
+	defer func() { backupScryptN = old }()
+	dir := t.TempDir()
+	key, enc := filepath.Join(dir, "federation.key"), filepath.Join(dir, "federation.key.enc")
+	pass := []byte("correct horse battery")
+	if res := rosterCLI(t, typing(pass, pass), "keygen", "--out", key, "--backup", enc); res.code != 0 {
+		t.Fatalf("keygen --backup: %d %s", res.code, res.stderr)
+	}
+	seed, _ := os.ReadFile(key)
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	restored := filepath.Join(dir, "restored.key")
+	res := rosterCLI(t, typing(pass), "restore-backup", "--from", enc, "--out", restored)
+	if res.code != 0 {
+		t.Fatalf("restore-backup: %d %s", res.code, res.stderr)
+	}
+	got, err := os.ReadFile(restored)
+	if err != nil || !bytes.Equal(got, seed) {
+		t.Fatalf("the restored key differs from the generated one: %v", err)
+	}
+	if st, _ := os.Stat(restored); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Errorf("the restored key has mode %o", st.Mode().Perm())
+	}
+	if !strings.Contains(res.stdout, base64.RawURLEncoding.EncodeToString(pub)) {
+		t.Errorf("restore-backup does not print the public key: %s", res.stdout)
+	}
+	for _, enc := range []string{hex.EncodeToString(seed), base64.RawURLEncoding.EncodeToString(seed), base64.StdEncoding.EncodeToString(seed)} {
+		if strings.Contains(res.stdout+res.stderr, enc) {
+			t.Fatal("restore-backup printed the seed")
+		}
+	}
+	// The restored key signs as the generated one: sign and verify a roster.
+	rosterFile := filepath.Join(dir, "roster.json")
+	os.WriteFile(rosterFile, []byte(roster1Doc), 0o644)
+	if res := rosterCLI(t, nil, "sign", "--key", restored, rosterFile); res.code != 0 {
+		t.Fatalf("sign with the restored key: %d %s", res.code, res.stderr)
+	}
+	if res := rosterCLI(t, nil, "verify", "--pub", base64.RawURLEncoding.EncodeToString(pub), rosterFile, rosterFile+".sig"); res.code != 0 {
+		t.Fatalf("verify under the generated key: %d %s", res.code, res.stderr)
+	}
+	// Never over an existing file; a wrong passphrase writes nothing.
+	if res := rosterCLI(t, typing(pass), "restore-backup", "--from", enc, "--out", restored); res.code != 1 || !strings.Contains(res.stderr, "already exists") {
+		t.Fatalf("restore-backup over an existing file: %d %s", res.code, res.stderr)
+	}
+	wrong := filepath.Join(dir, "wrong.key")
+	if res := rosterCLI(t, typing([]byte("not the passphrase")), "restore-backup", "--from", enc, "--out", wrong); res.code != 1 || !strings.Contains(res.stderr, "passphrase") {
+		t.Fatalf("restore-backup with a wrong passphrase: %d %s", res.code, res.stderr)
+	}
+	if _, err := os.Stat(wrong); err == nil {
+		t.Fatal("a wrong passphrase wrote a key file")
+	}
+	// Without a terminal nothing is read or written.
+	if res := rosterCLI(t, nil, "restore-backup", "--from", enc, "--out", wrong); res.code == 0 {
+		t.Fatal("restore-backup without a terminal succeeded")
+	}
+	// A file asking for other scrypt parameters, or naming another public
+	// key, is refused before any derivation under them.
+	raw, _ := os.ReadFile(enc)
+	for name, edit := range map[string]func(map[string]any){
+		"n":   func(m map[string]any) { m["n"] = float64(1 << 30) },
+		"r":   func(m map[string]any) { m["r"] = float64(1 << 20) },
+		"pub": func(m map[string]any) { m["pub"] = base64.RawURLEncoding.EncodeToString(make([]byte, 32)) },
+	} {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		edit(m)
+		bad, _ := json.Marshal(m)
+		badFile := filepath.Join(dir, "bad-"+name+".enc")
+		os.WriteFile(badFile, bad, 0o600)
+		out := filepath.Join(dir, "bad-"+name+".key")
+		if res := rosterCLI(t, typing(pass), "restore-backup", "--from", badFile, "--out", out); res.code != 1 || !strings.Contains(res.stderr, "not an intact backup") {
+			t.Fatalf("restore-backup of a file with %s changed: %d %s", name, res.code, res.stderr)
+		}
+		if _, err := os.Stat(out); err == nil {
+			t.Fatalf("a damaged backup (%s) wrote a key file", name)
+		}
 	}
 }
 
@@ -195,11 +283,20 @@ func TestRosterNext(t *testing.T) {
 	if !strings.Contains(res.stdout, void) {
 		t.Errorf("next --next-key does not print the void date %s: %s", void, res.stdout)
 	}
-	// The next key is kept unless --next-key says otherwise, and "" drops it.
+	// A named next key is carried only on request (review L-10): without
+	// a choice nothing is written; --keep-next-key keeps it, and "" drops
+	// it.
 	res = rosterCLI(t, nil, "next", "--from", out, "--out", out)
+	if raw2, _ := os.ReadFile(out); res.code != 1 || !bytes.Equal(raw2, raw) || !strings.Contains(res.stderr, "--keep-next-key") {
+		t.Fatalf("next without a choice about the next key: %d %s", res.code, res.stderr)
+	}
+	if res := rosterCLI(t, nil, "next", "--from", out, "--keep-next-key", "--next-key", ""); res.code == 0 {
+		t.Fatal("next with --keep-next-key and --next-key was taken")
+	}
+	res = rosterCLI(t, nil, "next", "--from", out, "--out", out, "--keep-next-key")
 	raw, _ = os.ReadFile(out)
 	if r, _ := fedroster.ParseRoster(raw); res.code != 0 || r.Seq != 3 || !r.NextKey.Equal(nk) {
-		t.Fatalf("next without --next-key: %d %s", res.code, raw)
+		t.Fatalf("next --keep-next-key: %d %s", res.code, raw)
 	}
 	res = rosterCLI(t, nil, "next", "--from", out, "--out", out, "--next-key", "")
 	raw, _ = os.ReadFile(out)
