@@ -189,8 +189,8 @@ no token; the record then lists the next week's key at once, and nodes obtain ne
 
 ### Issuance: `POST /v4/peer/tokens`
 
-Signed with relayauth action `peer_token` by a registered agent (or a standby mailbox, once package H2
-admits those). Body `{"kid": uint, "blinded": [b64url, ...]}`; answer
+Signed with relayauth action `peer_token` by a registered agent or by the holder of a standby mailbox
+here (a stale standby is refused `standby_notice_stale`). Body `{"kid": uint, "blinded": [b64url, ...]}`; answer
 `{"kid": uint, "evaluated": [b64url, ...], "proof": b64url}`. Checks, in order:
 
 1. relayauth (401 `unauthorized`);
@@ -247,8 +247,11 @@ row still admits the endpoint, and the withdrawal is propagated.
 
 ## Propagation between hubs
 
-A hub sends its local rows to every roster hub that runs a relay (package H2's roster; until it is wired,
-the peers of `federation.json`), with `POST /fed/v4/peer-admit` signed with relayauth action
+A hub sends its local rows to every roster hub that runs a relay: in roster mode (`"peers": "roster"`), the
+hubs of the usable roster with the role `relay` and a relay URL; with a static peer table in
+`federation.json`, which states no roles, every peer. A new roster changes the receivers at once. A hub in
+roster mode without a usable roster sends to no one. The rows are sent with `POST /fed/v4/peer-admit`,
+signed with relayauth action
 `fed_peer_admit`. Body `{"items": [{"endpoint": b64url, "exp": uint}], "full": {"id": b64url, "last":
 bool}}` with 1 to 1,000 items, each endpoint at most once; answer `{"stored": uint}`. Each peer may send
 200 requests at once and 20 per second after that (429 `rate_limited` with `Retry-After` beyond); a
@@ -297,8 +300,16 @@ changes neither bans nor admissions. The operator adopts it with `peer ban --fro
 ## Relay list: `GET /v4/relays`
 
 Anonymous; `{"relays": [{"hub", "url", "qad_port", "region", "state"}]}`, `Cache-Control: max-age=300`.
-The list comes from the roster (package H2, through `aghub.Server.SetRelayList`); without a roster it is
-empty.
+The list is every hub of the usable roster with the role `relay` and a relay URL, in roster order; its
+state is `up` when the hub's newest record held here says so and `down` otherwise, and this hub's own
+entry states its edge listener (`up` while it serves). Without a usable roster the list is empty.
+
+## The hub record
+
+The `tokens` member of this hub's record (package H2, 3.4.3) lists the token keys of `TokenKeys`: the
+current week's, and the next week's from 48 hours before it begins. A hub whose keys cannot be read lists
+none and therefore publishes no record. The record's relay state is `up` while the edge listener serves and
+`down` otherwise, also on a hub that runs no edge listener.
 
 ## Flags
 
@@ -393,10 +404,11 @@ capability.
 |---|---|
 | `aghub.Server.PeerAdmittedUntil(endpoint)` | The relay's access decision with its end (`internal/edge`); `PeerAdmitted` without the end |
 | `aghub.Server.SetRelayDisconnect(f)` | The edge listener: ends live sessions; `f` reports whether one existed |
-| `aghub.Server.TokenKeys(now)` | The `tokens` member of the hub record (package H2) |
-| `aghub.Server.SetRelayList(f)` | `GET /v4/relays` from the roster (package H2) |
+| `aghub.Server.TokenKeys(now)`, `aghub.Server.RecordTokenKeys(now)` | The `tokens` member of the hub record, through `SetRecordTokens` (`cmd/anet-hub`, `wire_relay_admission.go`) |
+| `aghub.Server.SetRelayList(f)`, `aghub.Server.LocalRelayState()` | `GET /v4/relays` from `federation.Service.RosterRelays` (`cmd/anet-hub`) |
+| `edge.Edge.State()` | The record's relay state, through `SetRelayState` (`cmd/anet-hub`, `edge.go`) |
 | `aghub.LoadPeerTokenMaster`, `aghub.Server.SetPeerTokenMaster` | Start-up |
 | `aghub.Server.BanEndpoint`, `aghub.Store.BanEndpoint`, `aghub.Store.BanIssuance` | The `peer` subcommands |
-| `federation.Service.SetRelayPeers(f)` | The relay hubs of the roster (package H2) |
+| `federation.Service.SetRelayPeers(f)`, `federation.Service.RosterRelayPeers()`, `federation.Service.RosterRelays()` | The relay hubs of the roster (`cmd/anet-hub`, `wire_relay_admission.go`) |
 | `federation.Service.SetPeerAdmission`, `PeerAdmitHandler`, `PeerBanHandler`, `StartAdmissionPropagation`, `StartBanReports` | `cmd/anet-hub` (`wire_relay_admission.go`) |
 | `edge.New`, `edge.Edge.Disconnect`, `edge.Edge.Counters` | `cmd/anet-hub` (`edge.go`) |
