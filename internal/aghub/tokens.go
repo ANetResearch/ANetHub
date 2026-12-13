@@ -198,10 +198,16 @@ func (s *Server) RecordTokenKeys(now time.Time) []fedroster.TokenKey {
 	return out
 }
 
-// LocalRelayState is the state of this hub's relay as its record states it
-// (SetRelayState): fedroster.StateUp or StateDown.
+// SetEdgeState installs the state of this hub's edge listener
+// (edge.Edge.State, "up" while it serves). It may be called while the hub
+// serves: the edge starts after the API listener.
+func (s *Server) SetEdgeState(f func() string) { s.admit.edgeState.Store(&f) }
+
+// LocalRelayState is the state of this hub's relay, fedroster.StateUp while
+// the edge listener serves and StateDown otherwise. cmd/anet-hub installs
+// it as the record's relay state (SetRelayState) before the hub serves.
 func (s *Server) LocalRelayState() string {
-	if f := s.h2.records.relayState; f != nil && f() == fedroster.StateUp {
+	if f := s.admit.edgeState.Load(); f != nil && (*f)() == fedroster.StateUp {
 		return fedroster.StateUp
 	}
 	return fedroster.StateDown

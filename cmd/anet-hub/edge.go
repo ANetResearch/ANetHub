@@ -136,8 +136,8 @@ func startEdge(ctx context.Context, f *hubFlags, srv *aghub.Server) (*edge.Edge,
 	}
 	srv.SetRelayDisconnect(e.Disconnect)
 	// The hub record states the relay up while the listener serves
-	// (package H2's record; review M-4).
-	srv.SetRelayState(func() string {
+	// (package H2's record, through LocalRelayState; review M-4).
+	srv.SetEdgeState(func() string {
 		if e.State() == "up" {
 			return fedroster.StateUp
 		}

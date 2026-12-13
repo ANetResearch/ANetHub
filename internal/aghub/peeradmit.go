@@ -122,6 +122,8 @@ type admitState struct {
 	maxPerSource int
 	// popCap is maxPopCache (a test lowers it).
 	popCap int
+	// edgeState is the edge listener's state (SetEdgeState).
+	edgeState atomic.Pointer[func() string]
 }
 
 // admitCounters are the counters of 4.3.1 and 9.5 that relay admission

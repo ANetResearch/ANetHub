@@ -18,6 +18,10 @@ import (
 // GET /v4/relays lists the roster's relays.
 func wireRelayAdmission(ctx context.Context, d *hubDeps, fed *federation.Service) {
 	d.srv0.SetRecordTokens(d.srv0.RecordTokenKeys)
+	// The record's relay state follows the edge listener, which starts
+	// later (startEdge, SetEdgeState); installed here, before the hub
+	// serves, since SetRelayState is not safe while it serves.
+	d.srv0.SetRelayState(d.srv0.LocalRelayState)
 	fed.SetRelayPeers(fed.RosterRelayPeers)
 	d.srv0.SetRelayList(func() ([]aghub.RelayEntry, error) { return relayList(d.srv0, fed, d.hubID.AID), nil })
 	fed.SetPeerAdmission(d.srv0)
