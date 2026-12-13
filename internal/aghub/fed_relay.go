@@ -224,7 +224,14 @@ func (s *Server) capPrecheckRemote(w http.ResponseWriter, r *http.Request, a *se
 	if s.fedState.negative(negKey{home, body.Owner, string(body.CapID)}, nowMS) {
 		return refuse(true)
 	}
-	if body.Epoch != mbox.Epoch || len(mbox.Pub) != ed25519.PublicKeySize {
+	if len(mbox.Pub) != ed25519.PublicKeySize {
+		return refuse(true)
+	}
+	if body.Epoch != mbox.Epoch {
+		// The key held may be one a peer served from an older key set or
+		// a retired signing key: the owner's resolution is made again at
+		// its next use, within the refresh bounds (review M-2).
+		s.fedState.markStale(body.Owner, now)
 		return refuse(true)
 	}
 	if !verifyEd25519(mbox.Pub, c.Body, c.Sig) {
@@ -348,7 +355,7 @@ func (s *Server) ServeForward(w http.ResponseWriter, r *http.Request, peer strin
 			wire3.Refuse(w, wire3.ReasonAccessInvalid)
 			return
 		}
-		m, found, registered, err := s.store.ownerMboxOf(cb.Owner)
+		m, found, registered, err := s.store.mailboxMboxOf(cb.Owner)
 		if err != nil {
 			wire3.Internal(w, err)
 			return
@@ -410,8 +417,9 @@ func (s *Server) ServeForward(w http.ResponseWriter, r *http.Request, peer strin
 			return
 		}
 	}
-	// 9. The recipient.
-	registered, err := s.store.agentRegistered(outer.To)
+	// 9. The recipient: registered here, or holding a standby mailbox here
+	// (connectivity v2, 3.3.6).
+	registered, err := s.store.mailboxHere(outer.To)
 	if err != nil {
 		wire3.Internal(w, err)
 		return
@@ -460,7 +468,7 @@ func (s *Server) ServeForward(w http.ResponseWriter, r *http.Request, peer strin
 	// that writes the row (§4.2.1 steps 9, 10). A refusal gives the tokens
 	// back.
 	queued, err := s.store.RelayEnqueue(RelayItem{To: outer.To, Envelope: body, Digest: digest,
-		Class: class, CapID: capID, Exp: outer.Exp, KID: outer.KID})
+		Class: class, CapID: capID, Exp: outer.Exp, KID: outer.KID, SrcHub: peer})
 	if err != nil || queued.Duplicate {
 		refundAll(takes)
 	}

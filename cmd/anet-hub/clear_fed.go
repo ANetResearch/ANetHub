@@ -143,12 +143,17 @@ func refusalValue(reason string, status int) string {
 	return strconv.Itoa(status)
 }
 
-// peerEndpointOf is the endpoint federation.json gives the peer hub aid, or
-// "" when it lists no such peer.
+// peerEndpointOf is the endpoint federation.json gives the peer hub aid (or
+// the held roster, with "peers": "roster"), or "" when it lists no such
+// peer.
 func peerEndpointOf(dir, aid string) (string, error) {
 	cfg, err := federation.LoadConfig(dir)
 	if err != nil {
 		return "", err
+	}
+	if cfg.RosterPeers {
+		// "peers": "roster": the peers are the hubs of the held roster.
+		return federation.RosterPeerEndpoint(dir, aid)
 	}
 	for _, p := range cfg.Peers {
 		if p.AID == aid {

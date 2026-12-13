@@ -193,11 +193,12 @@ func (s *Service) pinnedOrNone(aid string) ([]identity.SignedEvent, error) {
 // history that does not extend its pin, keeps its pin; the others go on.
 // It returns how many pins grew.
 func (s *Service) SyncPeerKELs(ctx context.Context) (extended int) {
-	for i := range s.cfg.Peers {
+	peers := s.peerList()
+	for i := range peers {
 		if ctx.Err() != nil {
 			return extended
 		}
-		p := &s.cfg.Peers[i]
+		p := &peers[i]
 		f := s.peerKELFetchOf(p.AID)
 		f.mu.Lock()
 		before, _ := s.pinnedPeerKEL(p.AID)

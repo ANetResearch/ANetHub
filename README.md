@@ -324,10 +324,12 @@ To report a vulnerability, see ANet's
 | `GET /v4/push` | Push channel for anet 0.4.0 nodes: subscriptions signed per identity, mail, acknowledgements and notices ([docs/PUSH.md](docs/PUSH.md)) |
 | `GET /v4/watch` | Watch channel: delivery status of one handed-over row, pushed to the sender's anonymous side ([docs/PUSH.md](docs/PUSH.md)) |
 | `POST /relay/poll` with `wait_ms` | Long poll on wire 4, the fallback of the push channel |
+| `GET /v4/hubs`, `GET /v4/hub/record` | The federation roster with every roster hub's record, and this hub's own record ([docs/FEDERATION.md](docs/FEDERATION.md)) |
+| `POST /v4/mailbox/standby`, `POST /v4/mailbox/standby:leave` | Standby mailboxes for identities whose home is another roster hub ([docs/FEDERATION.md](docs/FEDERATION.md)) |
 | `/healthz` | Version, commit and build time; `X-Anet-Wire` reports the wire version |
-| `/fed/v3/*` | Signed peer-hub calls checked against pinned key histories |
+| `/fed/v3/*`, `/fed/v4/*` | Signed peer-hub calls checked against pinned key histories; v4 adds roster gossip, the event channel and standby buckets ([docs/FEDERATION.md](docs/FEDERATION.md)) |
 | `/x402/supply`, `/x402/issuance`, `/x402/issuance/head` | Published credit-supply totals |
-| `anet-hub` | Public hub and operator subcommands |
+| `anet-hub` | Public hub and operator subcommands; `anet-hub roster` is the owner's roster tooling ([docs/FEDERATION.md](docs/FEDERATION.md)) |
 | `anet-hub-admin` | Separate operator console; routes documented in [docs/ADMIN.md](docs/ADMIN.md) |
 
 <details>

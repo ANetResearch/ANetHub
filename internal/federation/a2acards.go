@@ -149,8 +149,9 @@ func b64url(b []byte) string {
 // one that answers 403 not_peer does not share its directory with this
 // hub. Neither is a refusal of an entry and nothing is counted.
 func (s *Service) syncA2ACards(ctx context.Context, full bool) (admitted, refused int) {
-	for i := range s.cfg.Peers {
-		p := &s.cfg.Peers[i]
+	peers := s.peerList()
+	for i := range peers {
+		p := &peers[i]
 		cursor := s.peerA2ACursor(p.AID)
 		if full {
 			cursor = 0

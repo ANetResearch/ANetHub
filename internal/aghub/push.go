@@ -924,9 +924,12 @@ type verifiedSub struct {
 // in this order: the authority is one of this hub's (bad_authority); the AID
 // has a mailbox here (unknown_aid); ts within MaxSkew (unauthorized); seq
 // and the signature under the tip of the stored key history (unauthorized,
-// a retired key included); RC1 (ts_stale, replayed). A standby AID is accepted while
-// its row exists, also when its last notice is stale, so that queued mail
-// drains (3.3.6, N-13). For a registered AID it also does what an
+// a retired key included); RC1 (ts_stale, replayed). For an AID that is not
+// registered here the signature comes first (verifyStandbySub): without a
+// key of the identity the sub is refused unknown_aid whether or not a
+// standby row exists (3.3.5). A standby AID is accepted while its row
+// exists, also when its last notice is stale, so that queued mail drains
+// (3.3.6, N-13). For a registered AID it also does what an
 // authenticated request does: the release from a restore quarantine and the
 // trial credit.
 func (s *Server) verifySub(f *subFrame, nonce []byte, ip net.IP) (verifiedSub, *subRefusal) {
@@ -940,17 +943,9 @@ func (s *Server) verifySub(f *subFrame, nonce []byte, ip net.IP) (verifiedSub, *
 	var v verifiedSub
 	kelBytes, err := s.store.AgentKEL(aid)
 	if err != nil {
-		if s.chans.standby == nil {
-			return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnknownAID}
-		}
-		k, ok, err := s.chans.standby(aid)
-		if err != nil {
-			return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
-		}
-		if !ok {
-			return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnknownAID}
-		}
-		kelBytes, v.standby = k, true
+		// Not registered here: a standby AID or nobody, refused alike until
+		// a key of the identity signed (standby.go, 3.3.5).
+		return s.verifyStandbySub(f, nonce, aid, authority)
 	}
 	kel, err := identity.UnmarshalKEL(kelBytes)
 	if err != nil {
@@ -980,11 +975,9 @@ func (s *Server) verifySub(f *subFrame, nonce []byte, ip net.IP) (verifiedSub, *
 		}
 		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnauthorized}
 	}
-	if !v.standby {
-		s.store.releaseOnCurrentKey(aid)
-		if _, err := s.store.maybeGrantTrial(aid, ip); err != nil {
-			log.Printf("hub: push: a trial credit: %v", redactAIDs(err))
-		}
+	s.store.releaseOnCurrentKey(aid)
+	if _, err := s.store.maybeGrantTrial(aid, ip); err != nil {
+		log.Printf("hub: push: a trial credit: %v", redactAIDs(err))
 	}
 	return v, nil
 }

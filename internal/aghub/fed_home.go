@@ -202,6 +202,7 @@ type homeInfo struct {
 	mbox  seal.Mbox
 	at    time.Time
 	stale bool // its home refused a credential since: make it again at the next use
+	kel   int  // events of the key history the entry verified under; 0 when unknown
 }
 
 // negKey is a credential a home refused (SSR-H14a): the key holds the home,
@@ -243,11 +244,17 @@ type fedState struct {
 	buckets     *lru[bucketKey, *bucketAnswer]
 	bucketBytes int
 	peerBits    map[string]int
+	// standbys are the mailbox keys found in standby buckets (SR-10), per
+	// owner and per hub that served them: such a key is used only for a
+	// send hinted to that hub, and never in place of one from the
+	// directory (review M-2).
+	standbys *lru[string, map[string]homeInfo]
 }
 
 func newFedState() *fedState {
 	return &fedState{homes: newLRU[string, homeInfo](HomeCacheMax), refreshed: newLRU[string, time.Time](HomeCacheMax),
-		neg: newLRU[negKey, uint64](NegCacheMax), buckets: newLRU[bucketKey, *bucketAnswer](1 << 20),
+		standbys: newLRU[string, map[string]homeInfo](HomeCacheMax),
+		neg:      newLRU[negKey, uint64](NegCacheMax), buckets: newLRU[bucketKey, *bucketAnswer](1 << 20),
 		peerBits: map[string]int{}}
 }
 
@@ -268,6 +275,49 @@ func (f *fedState) putHome(aid string, h homeInfo) {
 	f.homes.put(aid, h)
 }
 
+// standbyHome is the mailbox key the standby bucket of hub gave for owner,
+// if it is younger than HomeCacheTTL; stale is set when a credential failed
+// against it since (markStale), as for a directory entry.
+func (f *fedState) standbyHome(owner, hub string, now time.Time) (homeInfo, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, _ := f.standbys.get(owner)
+	h, ok := m[hub]
+	if !ok || now.Sub(h.at) >= HomeCacheTTL || now.Before(h.at) {
+		return homeInfo{}, false
+	}
+	return h, true
+}
+
+// putStandbyHome keeps h, verified from hub's standby bucket, for owner and
+// hub. It is refused (false) when it would lower what this hub holds: a
+// shorter key history or a lower mailbox key epoch than the directory gave
+// for owner, or than hub's bucket gave before (unless that entry is
+// stale). A member serving a key history that ends before a rotation, or
+// an older key set, cannot replace a newer one; and since entries of other
+// hubs are not compared, it cannot block them either (review M-2).
+func (f *fedState) putStandbyHome(owner, hub string, h homeInfo) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lower := func(o homeInfo) bool {
+		return h.kel < o.kel || usableMbox(o.mbox) && h.mbox.Epoch < o.mbox.Epoch
+	}
+	if o, ok := f.homes.get(owner); ok && lower(o) {
+		return false
+	}
+	old, _ := f.standbys.get(owner)
+	if o, ok := old[hub]; ok && !o.stale && lower(o) {
+		return false
+	}
+	m := make(map[string]homeInfo, len(old)+1)
+	for k, v := range old {
+		m[k] = v
+	}
+	m[hub] = h
+	f.standbys.put(owner, m)
+	return true
+}
+
 // markStale has aid's resolution made again at its next use (SSR-H14a 2,
 // §2.12): after its home refused a credential, or answered that aid is not
 // registered there, or a credential did not verify under the mailbox key
@@ -276,6 +326,16 @@ func (f *fedState) putHome(aid string, h homeInfo) {
 func (f *fedState) markStale(aid string, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// What standby buckets gave for aid is made again too, at the next
+	// send hinted to each (review M-2).
+	if m, ok := f.standbys.get(aid); ok {
+		next := make(map[string]homeInfo, len(m))
+		for k, v := range m {
+			v.stale = true
+			next[k] = v
+		}
+		f.standbys.put(aid, next)
+	}
 	h, ok := f.homes.get(aid)
 	if !ok || now.Sub(h.at) >= HomeCacheTTL || now.Before(h.at) {
 		h = homeInfo{at: now}
@@ -783,6 +843,15 @@ func (s *Server) resolveOwner(ctx context.Context, owner, hint string, capEpoch 
 	case carded && usableMbox(cardMbox):
 		held = homeInfo{home: cardAt, mbox: cardMbox, stale: haveCache && cached.stale}
 	}
+	// A mailbox key from a standby bucket serves only a send hinted to the
+	// hub whose bucket gave it, and only while neither the directory nor
+	// a card gives one (review M-2).
+	fromStandby := false
+	if !usableMbox(held.mbox) && hinted != "" {
+		if sb, ok := s.fedState.standbyHome(owner, hinted, now); ok {
+			held, fromStandby = sb, true
+		}
+	}
 	behind := !usableMbox(held.mbox) || capEpoch > held.mbox.Epoch || held.stale
 	if behind && (!haveCache && !carded || s.fedState.mayRefresh(owner, now)) {
 		peers := s.fed.DeliveryPeers()
@@ -793,8 +862,21 @@ func (s *Server) resolveOwner(ctx context.Context, owner, hint string, capEpoch 
 			peers = []string{cardAt}
 		}
 		if e, ok := s.lookupEntry(ctx, owner, peers, haveCache || carded); ok {
-			held = homeInfo{home: e.home, mbox: e.mbox, at: now}
+			held = homeInfo{home: e.home, mbox: e.mbox, at: now, kel: len(e.kel)}
 			s.fedState.putHome(owner, held)
+		} else if hinted != "" {
+			// The hint names a hub that holds no directory entry for the
+			// owner: its standby mailbox, if that hub holds one (SR-10,
+			// connectivity v2 3.3.4 step 3). The entry's home is the
+			// owner's witness; the forward still goes to the hinted hub.
+			// The key is kept for this hub only (putStandbyHome), and it
+			// does not replace a key the directory or a card gave.
+			if e, ok := s.lookupStandby(ctx, owner, hinted); ok {
+				sb := homeInfo{home: e.home, mbox: e.mbox, at: now, kel: len(e.kel)}
+				if s.fedState.putStandbyHome(owner, hinted, sb) && (fromStandby || !usableMbox(held.mbox)) {
+					held = sb
+				}
+			}
 		}
 	}
 	home := hinted

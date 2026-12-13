@@ -404,7 +404,8 @@ func TestTheRelayDoesNotStoreTheSender(t *testing.T) {
 	}
 	rows.Close()
 	sort.Strings(cols)
-	if want := []string{"cap_id", "class", "created_at", "env_digest", "exp", "id", "payload", "rid", "size", "to_aid"}; strings.Join(cols, ",") != strings.Join(want, ",") {
+	// src_hub (schema 4) names the forwarding hub, NULL for a local send.
+	if want := []string{"cap_id", "class", "created_at", "env_digest", "exp", "id", "payload", "rid", "size", "src_hub", "to_aid"}; strings.Join(cols, ",") != strings.Join(want, ",") {
 		t.Fatalf("relay_message columns = %v, want %v", cols, want)
 	}
 	var n int

@@ -579,6 +579,9 @@ type authed struct {
 	AID  string
 	Body []byte
 	KEL  []byte
+	// Standby: the signer holds a standby mailbox here, not a
+	// registration (connectivity v2, 3.3.6; standby.go standbyAuth).
+	Standby bool
 }
 
 // authRegistered authenticates a request from an agent registered here,
@@ -601,9 +604,9 @@ func (s *Server) authRegistered(w http.ResponseWriter, r *http.Request, action s
 	}
 	kelBytes, err := s.store.AgentKEL(a.AID)
 	if err != nil {
-		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnauthorized,
-			Error: "The signer " + a.AID + " is not registered here; register first."})
-		return authed{}, false
+		// Not registered here: a standby AID, or nobody, answered alike
+		// until the signature verifies (standby.go authStandby; 3.3.5).
+		return s.authStandby(w, r, a, action, limit)
 	}
 	kel, err := identity.UnmarshalKEL(kelBytes)
 	if err != nil {

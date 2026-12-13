@@ -138,14 +138,14 @@ func (s *Store) StoreDAcks(toAID string, items []AckItem) (AckResult, error) {
 	if len(items) == 0 {
 		return AckResult{}, nil
 	}
-	res, rids, err := s.storeDAcks(toAID, items)
+	res, gone, err := s.storeDAcks(toAID, items)
 	if err == nil {
-		s.bus.publishGone(rids)
+		s.publishGoneRows(gone)
 	}
 	return res, err
 }
 
-func (s *Store) storeDAcks(toAID string, items []AckItem) (AckResult, [][]byte, error) {
+func (s *Store) storeDAcks(toAID string, items []AckItem) (AckResult, goneRows, error) {
 	ids := make([]int64, len(items))
 	for i, it := range items {
 		ids[i] = it.ID
@@ -154,12 +154,12 @@ func (s *Store) storeDAcks(toAID string, items []AckItem) (AckResult, [][]byte, 
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return AckResult{}, nil, err
+		return AckResult{}, goneRows{}, err
 	}
 	defer tx.Rollback()
-	deleted, rids, err := relayAckTx(tx, toAID, ids)
+	deleted, gone, err := relayAckTx(tx, toAID, ids)
 	if err != nil {
-		return AckResult{}, nil, err
+		return AckResult{}, goneRows{}, err
 	}
 	res := AckResult{Acked: len(deleted)}
 	exp := s.now().Add(DAckTTL).UnixMilli()
@@ -174,15 +174,15 @@ func (s *Store) storeDAcks(toAID string, items []AckItem) (AckResult, [][]byte, 
 			continue
 		}
 		if len(it.Handle) != seal.HandleLen || len(it.DAck) != seal.DAckLen {
-			return AckResult{}, nil, fmt.Errorf("hub: a delivery confirmation of %d and %d bytes", len(it.Handle), len(it.DAck))
+			return AckResult{}, goneRows{}, fmt.Errorf("hub: a delivery confirmation of %d and %d bytes", len(it.Handle), len(it.DAck))
 		}
 		up, err := tx.Exec(`UPDATE relay_dack SET dack=?, exp=? WHERE handle=?`, it.DAck, exp, it.Handle)
 		if err != nil {
-			return AckResult{}, nil, err
+			return AckResult{}, goneRows{}, err
 		}
 		if n, _ := up.RowsAffected(); n == 0 {
 			if _, err := tx.Exec(`INSERT INTO relay_dack(handle, dack, exp) VALUES(?,?,?)`, it.Handle, it.DAck, exp); err != nil {
-				return AckResult{}, nil, err
+				return AckResult{}, goneRows{}, err
 			}
 			inserted++
 		}
@@ -190,15 +190,15 @@ func (s *Store) storeDAcks(toAID string, items []AckItem) (AckResult, [][]byte, 
 	}
 	rows, evicted, err := s.boundDAcksTx(tx, inserted)
 	if err != nil {
-		return AckResult{}, nil, err
+		return AckResult{}, goneRows{}, err
 	}
 	res.Evicted = int(evicted)
 	if err := tx.Commit(); err != nil {
 		s.dack.known = false
-		return AckResult{}, nil, err
+		return AckResult{}, goneRows{}, err
 	}
 	s.dack.known, s.dack.rows = true, rows
-	return res, rids, nil
+	return res, gone, nil
 }
 
 // boundDAcksTx keeps relay_dack within its bound once inserted rows were

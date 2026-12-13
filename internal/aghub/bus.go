@@ -39,7 +39,7 @@ type aidListener interface {
 // ridListener is told that the mailbox row with a rid it watches has left
 // the mailbox (acked or expired). It must return at once.
 type ridListener interface {
-	busGone(rid [RIDLen]byte)
+	busGone(rid [RIDLen]byte, from string)
 }
 
 // mailBus is the bus of one store.
@@ -134,9 +134,14 @@ func (b *mailBus) publishNotice(aid string, notice []byte) {
 	}
 }
 
-// publishGone tells the listeners of each rid that its row left the
-// mailbox. A rid of another length than RIDLen is skipped.
-func (b *mailBus) publishGone(rids [][]byte) {
+// publishGone tells the listeners of each rid that its row left this
+// hub's mailbox. A rid of another length than RIDLen is skipped.
+func (b *mailBus) publishGone(rids [][]byte) { b.publishGoneFrom("", rids) }
+
+// publishGoneFrom tells the listeners of each rid that its row left the
+// mailbox of from: a peer hub's AID for the gone frames of its event
+// channel, "" for this hub's own mailbox.
+func (b *mailBus) publishGoneFrom(from string, rids [][]byte) {
 	if len(rids) == 0 {
 		return
 	}
@@ -151,7 +156,7 @@ func (b *mailBus) publishGone(rids [][]byte) {
 		}
 		key := [RIDLen]byte(r)
 		for l := range b.rids[key] {
-			l.busGone(key)
+			l.busGone(key, from)
 		}
 	}
 }

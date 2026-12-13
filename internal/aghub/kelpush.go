@@ -37,11 +37,13 @@ import (
 //  2. the body, at most kelPushBodyLimit, decoded strictly, with aid and
 //     kel: 413 too_large, 400 bad_request;
 //  3. aid is an AID: 400 bad_request;
-//  4. this hub holds a key history for aid: 404 unknown_aid (before the
-//     pushed one is decoded, so a push for an AID nobody registered here
-//     costs no replay);
 //  5. kel is base64url, decodes within the caps every sender applies, and
-//     replays to aid: 400 kel_invalid;
+//     replays to aid: 400 kel_invalid (before step 4, for every AID alike:
+//     no refusal depends on whether a standby row exists, 3.3.5);
+//  4. this hub holds a key history for aid: 404 unknown_aid. A standby
+//     row (connectivity v2, 3.3.6) takes a push that extends it, and the
+//     push is still answered unknown_aid, as for an AID this hub does not
+//     know (3.3.5);
 //  6. kel extends the history held, or is the same: 409 kel_fork,
 //     kel_rollback;
 //  7. the new events' times (R-9, R-10, as /register): 400
@@ -117,16 +119,9 @@ func (s *Server) hKELPush(w http.ResponseWriter, r *http.Request) {
 			Error: "The member \"aid\" is not a complete AID; send the agent's own AID as anet prints it."})
 		return
 	}
-	// 4. An AID this hub holds a key history for.
-	if known, err := s.store.holdsKEL(req.AID); err != nil {
-		wire3.Internal(w, err)
-		return
-	} else if !known {
-		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnknownAID,
-			Error: "This hub holds no key history for this AID; push it to the hubs that witnessed it."})
-		return
-	}
-	// 5. The pushed key history.
+	// 5. The pushed key history, for every AID alike (before the lookup of
+	// step 4, so that a refusal never depends on whether a standby row
+	// exists; 3.3.5, review H-1).
 	raw, err := wire3.DecodeB64URL("kel", req.KEL)
 	if err != nil {
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonKELInvalid,
@@ -148,6 +143,30 @@ func (s *Server) hKELPush(w http.ResponseWriter, r *http.Request) {
 			Error: "The key history does not replay to the aid it is pushed for; send that identity's own key history."})
 		return
 	}
+	// 4. An AID this hub holds a key history for: a registration or a
+	// tombstone. Every other AID is answered unknown_aid. When it has a
+	// standby row, a history that extends the row's is taken first
+	// (pushStandbyKEL), without a different answer: an extension may be
+	// public at the witness, so the answer would tell a stranger that the
+	// row exists (3.3.5, review H-1). The node treats unknown_aid from a
+	// hub that keeps its standby as nothing to do, and its signed daily
+	// standby registration carries its key history in any case.
+	known, err := s.store.holdsKEL(req.AID)
+	if err != nil {
+		wire3.Internal(w, err)
+		return
+	}
+	if !known {
+		_, err := s.pushStandbyKEL(req.AID, kel)
+		switch {
+		case err == nil, errors.Is(err, errNoKEL), errors.Is(err, ErrKELNotExtended), errors.Is(err, errStandbyFull),
+			errors.Is(err, identity.ErrEventFromFuture), errors.Is(err, identity.ErrEventTooOld):
+		default:
+			log.Printf("hub: kel:push for a standby mailbox: %s", redactAIDs(err))
+		}
+		refuseNoKEL(w)
+		return
+	}
 	// 6 to 9.
 	res, err := s.store.PushKEL(req.AID, kel)
 	switch {
@@ -167,6 +186,13 @@ func (s *Server) hKELPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, KELPushResponse{AID: req.AID, Seq: res.Seq, Head: res.Head, Unchanged: res.Unchanged})
+}
+
+// refuseNoKEL is the answer for an AID this hub holds no key history for
+// that the push may change (step 4).
+func refuseNoKEL(w http.ResponseWriter) {
+	wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnknownAID,
+		Error: "This hub holds no key history for this AID; push it to the hubs that witnessed it."})
 }
 
 // refuseEventTime answers a key history with a new event outside this hub's

@@ -600,3 +600,35 @@ func TestWatchViaHubCopyExpires(t *testing.T) {
 		t.Fatalf("%d copies after the purge", n)
 	}
 }
+
+// A peer's gone frame wakes only the watches of rows forwarded to that
+// peer: the same rid reported by another member asks nothing (review L-5).
+func TestWatchViaHubGoneFromAnotherPeer(t *testing.T) {
+	peer := newPushHubAs(t, newHubIdentity(t), fastChannels)
+	h := newPushHub(t, fastChannels)
+	fed := &flakyFed{fakeFed: fakeFed{peer: peer.aid, store: peer.store}}
+	h.s.SetFederation(fed)
+	bob := peer.agent(t, "bob")
+	q := peer.queue(t, bob, uniqueCT(8))
+	handle, dack := random(16), random(80)
+	w := h.dialWatch(t)
+	w.send(map[string]any{"t": "watch", "via_hub": peer.aid,
+		"items": []map[string]any{{"rid": b64(q.RID), "handle": b64(handle)}}})
+	if st := w.expect("status"); st.items()[0].str("state") != "queued" {
+		t.Fatalf("%v", st)
+	}
+	if _, err := peer.store.StoreDAcks(bob.AID(), []aghub.AckItem{{ID: q.ID, Handle: handle, DAck: dack}}); err != nil {
+		t.Fatal(err)
+	}
+	asked := fed.asked.Load()
+	h.s.PeerRowsGoneFrom(newHubIdentity(t).AID, [][]byte{q.RID})
+	w.quiet(300 * time.Millisecond)
+	if n := fed.asked.Load(); n != asked {
+		t.Fatalf("a gone frame of another member asked the peer: %d asks, %d before", n, asked)
+	}
+	h.s.PeerRowsGoneFrom(peer.aid, [][]byte{q.RID})
+	f, err := w.readWithin(2 * time.Second)
+	if err != nil || f.items()[0].str("state") != "done" {
+		t.Fatalf("after the peer's own gone frame: %v %v", f, err)
+	}
+}
