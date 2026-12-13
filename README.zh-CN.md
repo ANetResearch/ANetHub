@@ -182,6 +182,17 @@ HTTP 网关（`/x402/resource/…`）和代金券已移除；该路径返回 `41
 
 <a id="versions"></a>
 
+### 0.4.0 新增内容
+
+ANetHub **0.4.0** 在 Hub 线协议 3 之外引入线协议 4（连接性 v2），基于 ANetCore v0.17.4 与 go-iroh v0.6.1-anet.2，随 anet 0.4.0 发布。anet 0.3.0 起的节点继续通过线协议 3 工作。数据库在首次启动时由第 3 版结构升级到第 4 版；升级前请先用 `deploy/hub-db-roll.sh` 备份（回退到 0.3.3 需恢复该备份）。
+
+- **推送与订阅通道：** 节点与每个 Hub 保持一条 WebSocket 用于邮件与确认（`/v4/push`），另一条用于已发邮件的投递状态（`/v4/watch`），取代轮询；长轮询仍作为后备。经 nginx 时在 443 端口的 `/v4/` 下提供（`deploy/nginx-hub-v4.locations`），也可直接经边缘监听端口提供。
+- **边缘监听、中继与地址发现：** `--edge-listen :8443` 提供 TLS，收到 `SIGHUP`（`ExecReload`）时重新加载证书；内置 go-iroh 中继用于节点间连接（`--relay-url`）；UDP 上提供 QUIC 地址发现（`--qad-listen :7842`）。使用中继须先获准入，单客户端速率与入站速率均有上限（默认 4 MiB/s 与 16 MiB/s）。
+- **匿名中继准入令牌：** Hub 签发盲令牌（VOPRF），节点凭令牌获得中继准入，Hub 无法把准入与领取令牌的身份关联起来。
+- **联邦名册：** Hub 依据由离线联邦密钥签名的名册组成联邦，该密钥的公钥已编译进本版本（`internal/fedkeys`）。`anet-hub roster` 提供所有者工具；每个 Hub 发布一份签名记录，载明其推送、中继与令牌密钥。详见 `docs/FEDERATION.md`。
+- **备用邮箱：** 节点可在名册中的其他 Hub 上登记备用邮箱，在其主 Hub 不可达时代收邮件。
+- **邮箱事件：** `--mailbox-events unix:///run/anet-hub/events.sock` 将邮箱事件送往 anet-push。
+
 ### 0.3.3 新增内容
 
 ANetHub **0.3.3** 是 Hub 线协议 3 上的补丁版本，随 anet 0.3.3 发布，基于 ANetCore v0.16.1，不改变线路格式和数据格式；0.3.1 的 Hub 可原地升级。版本号 0.3.2 被跳过，使 anet 与 ANetHub 的版本再次一致。

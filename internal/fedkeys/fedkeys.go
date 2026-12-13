@@ -24,10 +24,10 @@ import (
 const Epoch uint64 = 0
 
 // compiled are the production federation public keys, base64url without
-// padding (at most fedroster.MaxCompiledKeys). Empty until the owner hands
-// over the public key of the federation key (9.2 step 0, 9.4 item 1); a
-// hub built from this list accepts no roster until then.
-var compiled = []string{}
+// padding (at most fedroster.MaxCompiledKeys). The federation key was
+// generated on the owner's Mac on 2026-12-13 (9.2 step 0); SHA-256 of the
+// public key: 17785c3decb8734ac0f5faf5732c4d4882ebeb5f4effbef9a9857926c7e0f354.
+var compiled = []string{"chiKW_AgFJeL3FJeaChmuP2CBCqLQis__9_PGrOAEqU"}
 
 // Keys returns the compiled federation public keys. No build compiles a
 // test key: tests hand their own keys to federation.Service.EnableRoster.

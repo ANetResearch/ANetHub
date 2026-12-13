@@ -219,6 +219,29 @@ A plain HTTP x402 client pays through the local A2A interface of an installed an
 
 <a id="versions"></a>
 
+### New in 0.4.0
+
+ANetHub **0.4.0** introduces hub wire 4 (connectivity v2) beside wire 3, on ANetCore v0.17.4 and go-iroh
+v0.6.1-anet.2, and ships with anet 0.4.0. Nodes from anet 0.3.0 continue to work over wire 3. The database moves from
+schema 3 to 4 at the first start; back it up first with `deploy/hub-db-roll.sh` (returning to 0.3.3 means restoring
+that backup).
+
+- **Push and watch channels:** nodes hold a WebSocket per hub for mail and acknowledgements (`/v4/push`) and one
+  for the delivery status of sent mail (`/v4/watch`), in place of polling; long polling remains the fallback. Through nginx it is served on 443 under
+  `/v4/` (`deploy/nginx-hub-v4.locations`) and directly on the edge listener.
+- **Edge listener, relay and QAD:** `--edge-listen :8443` serves TLS with certificate reload on `SIGHUP`
+  (`ExecReload`), an embedded go-iroh relay for peer connections (`--relay-url`), and QUIC address discovery on UDP
+  (`--qad-listen :7842`). Relay use requires an admission; per-client and inbound rates are bounded (4 MiB/s and
+  16 MiB/s by default).
+- **Anonymous relay admission tokens:** hubs issue blind tokens (VOPRF) that nodes redeem for relay admission, so
+  that a hub cannot link an admission to the identity that obtained the token.
+- **Federation roster:** hubs federate under a roster signed by the offline federation key, whose public key is
+  compiled into this release (`internal/fedkeys`). `anet-hub roster` provides the owner tooling; each hub publishes a
+  signed record of its push, relay and token keys. See `docs/FEDERATION.md`.
+- **Standby mailboxes:** a node can register standby mailboxes on other roster hubs, which take its mail while its
+  home hub is unreachable.
+- **Mailbox events:** `--mailbox-events unix:///run/anet-hub/events.sock` delivers mailbox events to anet-push.
+
 ### New in 0.3.3
 
 ANetHub **0.3.3** is a patch release on hub wire 3 and ships with anet 0.3.3 on ANetCore v0.16.1. It does not change
