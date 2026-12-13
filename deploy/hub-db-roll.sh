@@ -137,9 +137,13 @@ done
 
 # Sunday: rotating backup without relay rows (keep 2) + conditional VACUUM
 if [ "$(date +%u)" = "7" ] || [ "${FORCE_WEEKLY:-0}" = 1 ]; then
-    backup="$DATA_DIR/hub-backup-$(date +%Y%m%d).db"
+    # One date for the backup, its temporary copy and the copy of the token
+    # master secret, so that a run across midnight names them alike and the
+    # prune below keeps the key copy with its backup.
+    day=$(date +%Y%m%d)
+    backup="$DATA_DIR/hub-backup-$day.db"
     if [ ! -e "$backup" ]; then
-        tmp="$DATA_DIR/.hub-backup-$(date +%Y%m%d).tmp.db"
+        tmp="$DATA_DIR/.hub-backup-$day.tmp.db"
         rm -f -- "$tmp" "$tmp-journal" "$tmp-wal" "$tmp-shm"
         # The temporary copy still holds relay rows until the DELETE below
         # has run; it is removed on every exit path, including a failed
@@ -169,7 +173,7 @@ if [ "$(date +%u)" = "7" ] || [ "${FORCE_WEEKLY:-0}" = 1 ]; then
         done
         # The token master secret beside the backup (umask 077: mode 0600).
         if [ -f "$DATA_DIR/peer-token.key" ]; then
-            keycopy="$DATA_DIR/peer-token-backup-$(date +%Y%m%d).key"
+            keycopy="$DATA_DIR/peer-token-backup-$day.key"
             (umask 077 && cp -- "$DATA_DIR/peer-token.key" "$keycopy.tmp" && chmod 0600 "$keycopy.tmp" && mv -f -- "$keycopy.tmp" "$keycopy")
             log "token master secret copied beside the backup: $keycopy"
         fi

@@ -24,13 +24,16 @@ type Certs struct {
 // hold a matching pair.
 func LoadCerts(certFile, keyFile string) (*Certs, error) {
 	c := &Certs{certFile: certFile, keyFile: keyFile}
-	if err := c.load(); err != nil {
+	if err := c.load(false); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-func (c *Certs) load() error {
+// load reads the pair; with refuseExpired, a leaf already expired is
+// refused and the certificate in use stays (a reload that would make things
+// worse; review I-5).
+func (c *Certs) load(refuseExpired bool) error {
 	pair, err := tls.LoadX509KeyPair(c.certFile, c.keyFile)
 	if err != nil {
 		return fmt.Errorf("edge: load the TLS certificate: %w", err)
@@ -42,14 +45,18 @@ func (c *Certs) load() error {
 	if err != nil {
 		return fmt.Errorf("edge: parse the TLS certificate: %w", err)
 	}
+	if refuseExpired && !time.Now().Before(leaf.NotAfter) {
+		return fmt.Errorf("edge: the TLS certificate in %s expired at %s", c.certFile, leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
 	pair.Leaf = leaf
 	c.cur.Store(&pair)
 	return nil
 }
 
-// Reload reads the files again. On an error the certificate in use stays.
+// Reload reads the files again. On an error, or when the new certificate
+// has already expired, the certificate in use stays.
 func (c *Certs) Reload() error {
-	if err := c.load(); err != nil {
+	if err := c.load(true); err != nil {
 		c.failed.Add(1)
 		return err
 	}

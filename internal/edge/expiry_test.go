@@ -116,3 +116,22 @@ func TestEdgeRefusesTrafficAfterTheAdmissionEnds(t *testing.T) {
 		t.Fatalf("an ended admission at the handshake: %v", err)
 	}
 }
+
+// Review I-5: a reload that finds a certificate already expired keeps the
+// one in use.
+func TestEdgeReloadRefusesAnExpiredCertificate(t *testing.T) {
+	te := newTestEdge(t, nil)
+	if _, _, err := testCA.WriteLeafUntil(te.dir, 7, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := te.certs.Reload(); err == nil {
+		t.Fatal("an expired certificate was loaded")
+	}
+	c, _ := te.certs.GetCertificate(nil)
+	if c.Leaf.SerialNumber.Int64() != 2 {
+		t.Fatalf("serial %d in use, want 2", c.Leaf.SerialNumber.Int64())
+	}
+	if got := te.e.Counters()["edge_cert_reload_failures"]; got != 1 {
+		t.Fatalf("edge_cert_reload_failures %d", got)
+	}
+}

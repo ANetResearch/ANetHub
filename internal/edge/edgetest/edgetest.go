@@ -265,6 +265,11 @@ func (ca *CA) Pool() *x509.CertPool {
 // and its key to dir/fullchain.pem and dir/privkey.pem (the names of 9.3),
 // replacing what is there.
 func (ca *CA) WriteLeaf(dir string, serial int64) (certFile, keyFile string, err error) {
+	return ca.WriteLeafUntil(dir, serial, time.Now().Add(24*time.Hour))
+}
+
+// WriteLeafUntil is WriteLeaf with the certificate's expiry.
+func (ca *CA) WriteLeafUntil(dir string, serial int64, notAfter time.Time) (certFile, keyFile string, err error) {
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", "", err
@@ -272,8 +277,8 @@ func (ca *CA) WriteLeaf(dir string, serial int64) (certFile, keyFile string, err
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(serial),
 		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotBefore:    notAfter.Add(-25 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
