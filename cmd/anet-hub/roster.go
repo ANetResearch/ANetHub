@@ -598,6 +598,20 @@ func runRosterVerify(c *console, args []string) int {
 
 // ---- publish ----
 
+// incomingOwnership decides, for a hub.db owned by hubUID (known false: the
+// platform does not say) and a process running as euid, whether publish
+// refuses (another user who cannot hand files over) or hands the written
+// files over to the hub's user (root publishing for another user).
+func incomingOwnership(hubUID, euid int, known bool) (refuse, handOver bool) {
+	switch {
+	case !known || euid == hubUID:
+		return false, false
+	case euid == 0:
+		return false, true
+	}
+	return true, false
+}
+
 // rosterCompiledKeys are the federation keys publish verifies a hub without
 // state under (fedkeys.Keys; a test's).
 var rosterCompiledKeys = fedkeys.Keys
@@ -612,6 +626,14 @@ func runRosterPublish(c *console, data string, args []string) int {
 	if _, err := os.Stat(filepath.Join(*dataDir, "hub.db")); err != nil {
 		return c.say("data.missing", map[string]string{"path": *dataDir})
 	}
+	// The pair is written with mode 0600 for the hub's user, the owner of
+	// hub.db: run as another user, publish would leave files the hub
+	// cannot read (review L-10). Root hands them over to that user.
+	hubUID, hubGID, known := fileOwner(filepath.Join(*dataDir, "hub.db"))
+	refuse, handOver := incomingOwnership(hubUID, os.Geteuid(), known)
+	if refuse {
+		return c.say("roster.publish_owner", map[string]string{"path": *dataDir})
+	}
 	signed, err := federation.ReadRosterFiles(pos[0])
 	if err != nil {
 		return c.say("roster.unreadable", map[string]string{"path": filepath.Join(pos[0], federation.RosterFile)})
@@ -625,6 +647,15 @@ func runRosterPublish(c *console, data string, args []string) int {
 	}
 	if err := federation.WriteIncoming(*dataDir, signed); err != nil {
 		return c.fail(err)
+	}
+	if handOver {
+		for _, name := range []string{federation.IncomingSigFile, federation.IncomingFile} {
+			if err := os.Lchown(filepath.Join(*dataDir, name), hubUID, hubGID); err != nil {
+				os.Remove(filepath.Join(*dataDir, federation.IncomingFile))
+				os.Remove(filepath.Join(*dataDir, federation.IncomingSigFile))
+				return c.fail(err)
+			}
+		}
 	}
 	return c.say("roster.publish_ok", map[string]string{"n": strconv.FormatUint(r.Seq, 10), "path": *dataDir})
 }

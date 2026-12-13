@@ -371,3 +371,25 @@ func TestOwnerToolingBuildsForDarwinArm64(t *testing.T) {
 		t.Fatalf("GOOS=darwin GOARCH=arm64 go build: %v\n%s", err, out)
 	}
 }
+
+// Review L-10: publish writes the incoming pair for the hub's user. Run as
+// that user it writes; as root for another user it hands the files over;
+// as any other user it refuses, since the hub could not read them.
+func TestRosterPublishOwnership(t *testing.T) {
+	for _, c := range []struct {
+		hub, euid      int
+		known          bool
+		refuse, handTo bool
+	}{
+		{hub: 501, euid: 501, known: true},
+		{hub: 501, euid: 0, known: true, handTo: true},
+		{hub: 501, euid: 502, known: true, refuse: true},
+		{hub: 0, euid: 0, known: true},
+		{hub: 501, euid: 502, known: false},
+	} {
+		refuse, handTo := incomingOwnership(c.hub, c.euid, c.known)
+		if refuse != c.refuse || handTo != c.handTo {
+			t.Errorf("hub.db of %d, run as %d (known %v): refuse %v, hand over %v", c.hub, c.euid, c.known, refuse, handTo)
+		}
+	}
+}

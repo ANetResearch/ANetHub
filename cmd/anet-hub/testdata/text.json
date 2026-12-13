@@ -678,6 +678,14 @@
       "en": "This hub does not accept the roster ({value}), so nothing was changed; use a newer roster signed with the current federation key and try again."
     },
     {
+      "key": "roster.publish_owner",
+      "class": "C",
+      "exit": 1,
+      "next_kind": "change_input",
+      "zh": "{path} 属于另一个用户，hub 读不到本命令写出的文件，什么都没有改；请改用 hub 的用户或 root 身份后重试。",
+      "en": "{path} belongs to another user, and the hub could not read the files this command writes, so nothing was changed; use the hub's user or root and try again."
+    },
+    {
       "key": "roster.publish_ok",
       "class": "I",
       "exit": 0,
