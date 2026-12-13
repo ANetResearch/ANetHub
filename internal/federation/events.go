@@ -29,6 +29,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
 	"github.com/ANetResearch/ANetCore/relayauth"
 	"github.com/ANetResearch/ANetCore/wire/wsframe"
 
@@ -70,6 +71,21 @@ func (c *eventsConn) stop() { c.once.Do(func() { close(c.done) }) }
 func (s *Service) eventsSrv() *eventsServer {
 	s.eventsOnce.Do(func() { s.events = &eventsServer{conns: map[string]*eventsConn{}} })
 	return s.events
+}
+
+// dropEventsNotIn ends the served connections of hubs that roster does not
+// list: a hub that left the roster receives no more gone frames (review
+// L-5).
+func (s *Service) dropEventsNotIn(roster *fedroster.Roster) {
+	es := s.eventsSrv()
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	for aid, c := range es.conns {
+		if roster.Hub(aid) == nil {
+			c.stop()
+			delete(es.conns, aid)
+		}
+	}
 }
 
 // ForwardedGone is told, by the kernel (aghub.Store.OnForwardedGone), the
@@ -146,7 +162,7 @@ func (s *Service) hEvents(w http.ResponseWriter, r *http.Request) {
 // checked against the registry (from is "hub" on the serving side, "peer"
 // on the connecting side) and given to onGone, pings go out every 25 s, and
 // 60 s without a frame or a pong closes 4408.
-func (s *Service) runEventsConn(ctx context.Context, ws *websocket.Conn, c *eventsConn, from string, onGone func([][]byte)) {
+func (s *Service) runEventsConn(ctx context.Context, ws *websocket.Conn, c *eventsConn, from string, onGone func(peer string, rids [][]byte)) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var lastMu sync.Mutex
@@ -195,7 +211,7 @@ func (s *Service) runEventsConn(ctx context.Context, ws *websocket.Conn, c *even
 					}
 				}
 				if onGone != nil && len(rids) > 0 {
-					onGone(rids)
+					onGone(c.peer, rids)
 				}
 			case "err":
 				// Logged once per connection: a peer cannot fill the log.
@@ -252,9 +268,11 @@ func (s *Service) runEventsConn(ctx context.Context, ws *websocket.Conn, c *even
 // ---- the connecting side ----
 
 // RunEvents keeps one event channel open to each peer until ctx ends,
-// handing the rids of each gone frame to onGone (aghub.Server.PeerRowsGone).
-// Peers that leave the roster are disconnected within eventsReconcile.
-func (s *Service) RunEvents(ctx context.Context, onGone func([][]byte)) {
+// handing the peer's AID and the rids of each gone frame to onGone
+// (aghub.Server.PeerRowsGoneFrom, which tells only the watches of rows
+// forwarded to that peer). Peers that leave the roster are disconnected
+// within eventsReconcile.
+func (s *Service) RunEvents(ctx context.Context, onGone func(peer string, rids [][]byte)) {
 	if !s.cfg.RosterPeers || s.roster == nil {
 		return
 	}
@@ -294,7 +312,7 @@ func (s *Service) RunEvents(ctx context.Context, onGone func([][]byte)) {
 }
 
 // keepEvents dials p's event channel again after each end, with backoff.
-func (s *Service) keepEvents(ctx context.Context, p Peer, onGone func([][]byte)) {
+func (s *Service) keepEvents(ctx context.Context, p Peer, onGone func(peer string, rids [][]byte)) {
 	backoff := eventsBackoffMin
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -321,7 +339,7 @@ func (s *Service) keepEvents(ctx context.Context, p Peer, onGone func([][]byte))
 // dialEvents opens one connection to p and serves it until it ends. The
 // upgrade is signed by Signer.Do (which also adopts a peer's ts floor once),
 // and its dialer sends the signed headers.
-func (s *Service) dialEvents(ctx context.Context, p Peer, onGone func([][]byte)) error {
+func (s *Service) dialEvents(ctx context.Context, p Peer, onGone func(peer string, rids [][]byte)) error {
 	u, err := eventsURL(p.Endpoint)
 	if err != nil {
 		return err

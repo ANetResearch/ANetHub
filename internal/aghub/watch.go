@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,7 +78,7 @@ func (s *Server) serveWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &watchConn{ch: s.chans, s: s, ticket: ticket, frames: make(chan wsMessage),
-		wake: make(chan struct{}, 1), gone: map[[RIDLen]byte]bool{}}
+		wake: make(chan struct{}, 1), gone: map[[RIDLen]byte][]string{}}
 	hj := &hijackRecorder{ResponseWriter: w}
 	ws, err := websocket.Accept(hj, r, acceptOptions(WatchSubprotocol, c.touch))
 	if err != nil {
@@ -133,15 +134,17 @@ type watchConn struct {
 
 	mu   sync.Mutex
 	wake chan struct{}
-	gone map[[RIDLen]byte]bool
+	gone map[[RIDLen]byte][]string // rid -> where it left: "" here, else the peer's AID
 }
 
 func (c *watchConn) touch() { c.lastRecv.Store(time.Now().UnixMilli()) }
 
 // busGone makes the connection a listener of the bus.
-func (c *watchConn) busGone(rid [RIDLen]byte) {
+func (c *watchConn) busGone(rid [RIDLen]byte, from string) {
 	c.mu.Lock()
-	c.gone[rid] = true
+	if !slices.Contains(c.gone[rid], from) {
+		c.gone[rid] = append(c.gone[rid], from)
+	}
 	c.mu.Unlock()
 	select {
 	case c.wake <- struct{}{}:
@@ -452,12 +455,17 @@ func (c *watchConn) onGot(m wsMessage) error {
 func (c *watchConn) onGone() error {
 	c.mu.Lock()
 	gone := c.gone
-	c.gone = map[[RIDLen]byte]bool{}
+	c.gone = map[[RIDLen]byte][]string{}
 	c.mu.Unlock()
 	var items []*watchItem
 	for _, it := range c.items {
-		if gone[it.rid] {
-			items = append(items, it)
+		// A peer's gone counts only for a watch of rows forwarded to that
+		// peer: another member cannot hurry the asks (review L-5).
+		for _, from := range gone[it.rid] {
+			if from == "" || from == c.via {
+				items = append(items, it)
+				break
+			}
 		}
 	}
 	if len(items) == 0 {

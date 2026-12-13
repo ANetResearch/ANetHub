@@ -172,6 +172,22 @@ func TestFedEventsReportForwardedRowsGone(t *testing.T) {
 	if g := c.goneRIDs(); len(g) != 0 {
 		t.Fatalf("c was told of rows it did not forward: %d", len(g))
 	}
+	a.goneMu.Lock()
+	from := append([]string(nil), a.goneFrom...)
+	a.goneMu.Unlock()
+	for _, f := range from {
+		if f != b.hubAID {
+			t.Fatalf("a gone frame handed on as from %q, not b", f)
+		}
+	}
+	// a leaves the roster b holds: b ends a's connection at once and does
+	// not take it again (review L-5).
+	b.publish(t, net.signRoster(2, testFedKey("one"), nil, b, c))
+	eventually(t, "b dropping the connection of a removed hub", func() bool { return b.fed.EventsConnectedForTest() == 1 })
+	time.Sleep(1500 * time.Millisecond) // a's first redial, refused
+	if n := b.fed.EventsConnectedForTest(); n != 1 {
+		t.Fatalf("b serves %d event connections after a left its roster", n)
+	}
 }
 
 // ---- helpers ----

@@ -127,6 +127,14 @@ func (s *Server) SetRosterAuthorities(f func() []string) { s.chans.rosterAuths =
 // the peer for its state at once instead of waiting for its schedule.
 func (s *Server) PeerRowsGone(rids [][]byte) { s.store.bus.publishGone(rids) }
 
+// PeerRowsGoneFrom is PeerRowsGone for the gone frames of peer's event
+// channel: only a watch of rows forwarded to peer (via_hub) asks again, so
+// that a member cannot hurry the asks about rows it never received (review
+// L-5).
+func (s *Server) PeerRowsGoneFrom(peer string, rids [][]byte) {
+	s.store.bus.publishGoneFrom(peer, rids)
+}
+
 // StandbyChanged tells the push channel that the standby row of aid was
 // written or deleted (package H2 calls it after every such change: a new
 // key history, a deletion, an expiry). The subscription of aid, if any, is

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
 	"github.com/ANetResearch/ANetCore/payment"
 
 	"github.com/ANetResearch/ANetHub/internal/aghub"
@@ -118,9 +119,18 @@ func init() {
 		// peers are asked for theirs every 10 minutes and the records
 		// fetched every hour, and one event channel is kept to each peer.
 		go fed.RunRosterGossip(ctx)
-		go fed.RunEvents(ctx, d.srv0.PeerRowsGone)
-		// Expired standby mailboxes are deleted with their rows.
+		go fed.RunEvents(ctx, d.srv0.PeerRowsGoneFrom)
+		// Expired standby mailboxes are deleted with their rows, and so
+		// are those whose witness left the roster: hourly, and at once
+		// when a new roster is held.
 		go d.srv0.RunStandbyJanitor(ctx.Done(), time.Hour)
+		fed.Roster().OnRoster(func(*fedroster.Roster) {
+			go func() {
+				if _, err := d.srv0.PurgeExpiredStandby(time.Now()); err != nil {
+					log.Printf("hub: deleting the standby mailboxes of removed witnesses: %v", err)
+				}
+			}()
+		})
 		if fed.Enabled() || fed.DiscoveryEnabled() || cfg.RosterPeers {
 			// Each peer's key history is read every 10 minutes and its
 			// pin extended, never replaced (KEL H-15).

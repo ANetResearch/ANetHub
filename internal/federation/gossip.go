@@ -128,6 +128,7 @@ func (s *Service) EnableRoster(dir string, compiled []ed25519.PublicKey, epoch u
 		}
 		s.roster.mu.Unlock()
 		s.saveTokenLog()
+		s.dropEventsNotIn(r)
 	})
 	return nil
 }
@@ -186,6 +187,9 @@ func (s *Service) saveTokenLog() {
 		return
 	}
 	s.roster.mu.Lock()
+	// Token keys of weeks before the last are no longer offered by anyone
+	// (review L-7).
+	s.roster.tokens.Prune(uint64(s.now().UnixMilli()))
 	raw, err := json.MarshalIndent(s.roster.tokens.Entries(), "", " ")
 	s.roster.mu.Unlock()
 	if err == nil {
@@ -423,6 +427,13 @@ func (s *Service) fetchRecord(ctx context.Context, r *fedroster.Roster, h *fedro
 	if err1 != nil || err2 != nil || err3 != nil {
 		return errors.New("an answer that is not base64url")
 	}
+	// A hub's own route serves its own record: another hub's, genuine or
+	// not, would keep a hub that is down listed as fetched (review L-3).
+	if p, err := fedroster.ParseRecord(rec); err != nil {
+		return err
+	} else if p.AID != h.AID {
+		return fmt.Errorf("it served the record of %s", p.AID)
+	}
 	return s.AdmitRecord(r, SignedRecord{Record: rec, Sig: sig, KEL: kelBlob}, h.AID)
 }
 
@@ -473,7 +484,13 @@ func (s *Service) AdmitRecord(r *fedroster.Roster, sr SignedRecord, source strin
 	// the future) and pinned before the record is held (fedroster's caller
 	// obligation, KEL H-15).
 	if len(longer) > len(heldKEL) {
-		if _, err := s.pinPeerKEL(aid, longer, longerBlob); err != nil {
+		// Under the peer's fetch lock, as every pin (pinPeerKEL; review
+		// L-4).
+		f := s.peerKELFetchOf(aid)
+		f.mu.Lock()
+		_, err := s.pinPeerKEL(aid, longer, longerBlob)
+		f.mu.Unlock()
+		if err != nil {
 			return fmt.Errorf("the KEL served with the record: %w", err)
 		}
 	}

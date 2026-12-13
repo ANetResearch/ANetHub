@@ -48,8 +48,9 @@ type rosterNode struct {
 	root http.Handler
 	down bool
 	// gone records the rids the event channel reported to this hub.
-	goneMu sync.Mutex
-	gone   [][]byte
+	goneMu   sync.Mutex
+	gone     [][]byte
+	goneFrom []string
 	// tokenPub is the token key this hub's record lists for each kid.
 	tokenPub func(kid uint64) []byte
 }
@@ -159,12 +160,14 @@ func (nd *rosterNode) setDown(v bool) {
 	nd.mu.Unlock()
 }
 
-// onGone is the node's PeerRowsGone, recorded.
-func (nd *rosterNode) onGone(rids [][]byte) {
+// onGone is the node's PeerRowsGoneFrom, recorded with the peer it came
+// from.
+func (nd *rosterNode) onGone(peer string, rids [][]byte) {
 	nd.goneMu.Lock()
 	nd.gone = append(nd.gone, rids...)
+	nd.goneFrom = append(nd.goneFrom, peer)
 	nd.goneMu.Unlock()
-	nd.srv.PeerRowsGone(rids)
+	nd.srv.PeerRowsGoneFrom(peer, rids)
 }
 
 func (nd *rosterNode) goneRIDs() [][]byte {
