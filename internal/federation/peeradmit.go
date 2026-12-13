@@ -317,12 +317,15 @@ type admitPropagator struct {
 // admitWorker is the link to one peer: the changes not yet sent, and when
 // the next complete set is due.
 type admitWorker struct {
-	p    *admitPropagator
-	peer Peer
+	p *admitPropagator
+	// aid is the peer's AID, never changed; peer (its endpoint may change)
+	// is read under mu (review R-3).
+	aid  string
 	wake chan struct{}
 	stop context.CancelFunc
 
 	mu           sync.Mutex
+	peer         Peer
 	pending      map[[ed25519.PublicKeySize]byte]uint64 // endpoint -> exp, 0 = withdraw
 	firstPending time.Time
 	needFull     bool
@@ -384,7 +387,7 @@ func (p *admitPropagator) syncPeers() {
 			continue
 		}
 		ctx, cancel := context.WithCancel(p.ctx)
-		w := &admitWorker{p: p, peer: peer, wake: make(chan struct{}, 1), stop: cancel,
+		w := &admitWorker{p: p, aid: peer.AID, peer: peer, wake: make(chan struct{}, 1), stop: cancel,
 			pending: map[[ed25519.PublicKeySize]byte]uint64{}, needFull: true}
 		p.workers[peer.AID] = w
 		go w.run(ctx)
@@ -465,7 +468,7 @@ func (w *admitWorker) step(ctx context.Context) time.Duration {
 	}
 	w.mu.Unlock()
 
-	queued, err := w.p.k.QueuedAdmitWithdrawals(w.peer.AID)
+	queued, err := w.p.k.QueuedAdmitWithdrawals(w.aid)
 	if err != nil {
 		log.Printf("hub: relay admission: reading the withdrawal queue: %v", err)
 	}
@@ -538,7 +541,7 @@ func (w *admitWorker) sendDelta(ctx context.Context, queued [][]byte) {
 					rest[it.ep] = it.exp
 				}
 				if it.exp == 0 {
-					if qerr := w.p.k.QueueAdmitWithdrawal(w.peer.AID, it.ep[:]); qerr != nil {
+					if qerr := w.p.k.QueueAdmitWithdrawal(w.aid, it.ep[:]); qerr != nil {
 						log.Printf("hub: relay admission: queueing a withdrawal: %v", qerr)
 					}
 				}
@@ -555,7 +558,7 @@ func (w *admitWorker) sendDelta(ctx context.Context, queued [][]byte) {
 			done = append(done, append([]byte(nil), it.ep[:]...))
 		}
 		if len(done) > 0 {
-			if err := w.p.k.DequeueAdmitWithdrawals(w.peer.AID, done); err != nil {
+			if err := w.p.k.DequeueAdmitWithdrawals(w.aid, done); err != nil {
 				log.Printf("hub: relay admission: clearing the withdrawal queue: %v", err)
 			}
 		}
@@ -570,7 +573,7 @@ func (w *admitWorker) sendDelta(ctx context.Context, queued [][]byte) {
 // is sent stay pending and follow it.
 func (w *admitWorker) sendFull(ctx context.Context) {
 	pending := w.takePending()
-	queued, qerr := w.p.k.QueuedAdmitWithdrawals(w.peer.AID)
+	queued, qerr := w.p.k.QueuedAdmitWithdrawals(w.aid)
 	endpoints, exps := w.p.k.LocalAdmissions()
 	items := make([]admitItem, 0, len(endpoints))
 	for i, ep := range endpoints {
@@ -597,7 +600,7 @@ func (w *admitWorker) sendFull(ctx context.Context) {
 	// newer than the changes taken before it and than every withdrawal
 	// queued before it: the peer deleted every row the set left out.
 	if qerr == nil && len(queued) > 0 {
-		if err := w.p.k.DequeueAdmitWithdrawals(w.peer.AID, queued); err != nil {
+		if err := w.p.k.DequeueAdmitWithdrawals(w.aid, queued); err != nil {
 			log.Printf("hub: relay admission: clearing the withdrawal queue: %v", err)
 		}
 	}
