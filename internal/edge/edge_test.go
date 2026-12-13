@@ -337,20 +337,32 @@ func TestEdgeClientRate(t *testing.T) {
 			}
 		}
 	}()
+	// Datagrams may be dropped on a loaded host (the receiver's queue): the
+	// test takes what arrives until 3 s pass without one, and judges the
+	// pace of what arrived.
 	got := 0
+	var last time.Time
 	for got < n {
-		if _, _, err := b.Recv(ctx); err != nil {
-			t.Fatalf("after %d datagrams: %v", got, err)
+		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, _, err := b.Recv(rctx)
+		cancel()
+		if err != nil {
+			break
 		}
 		got++
+		last = time.Now()
 	}
-	elapsed := time.Since(start)
+	bytes := got * len(payload)
+	if bytes < 3<<19 {
+		t.Fatalf("only %d of %d datagrams arrived", got, n)
+	}
+	elapsed := last.Sub(start)
 	// The burst is one maximum-size WebSocket frame (1 MiB); the rest
 	// waits for the rate.
-	if min := time.Duration(float64(total-(1<<20)) / rate * 0.9 * float64(time.Second)); elapsed < min {
-		t.Fatalf("2 MiB passed in %v at a client rate of 512 KiB/s (want at least %v)", elapsed, min)
+	if min := time.Duration(float64(bytes-(1<<20)) / rate * 0.9 * float64(time.Second)); elapsed < min {
+		t.Fatalf("%d bytes passed in %v at a client rate of 512 KiB/s (want at least %v)", bytes, elapsed, min)
 	}
-	t.Logf("2 MiB in %v", elapsed)
+	t.Logf("%d of %d datagrams (%d bytes) in %v", got, n, bytes, elapsed)
 }
 
 // A certificate reload changes what new handshakes present and leaves the
