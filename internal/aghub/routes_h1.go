@@ -53,6 +53,11 @@ type channels struct {
 	// standby, when set (package H2), is the standby mailbox of an AID not
 	// registered here: its key history and whether its row exists (3.3.6).
 	standby func(aid string) (kel []byte, ok bool, err error)
+	// standbyCheck, when set (package H2, with the store's standby rows),
+	// checks a sub's signature under the current key of aid's standby row
+	// before any row is read, and then returns the row's key history
+	// (3.3.5). Without it the sub is checked against standby's answer.
+	standbyCheck func(aid string, seq uint64, pre, sig []byte) (kel []byte, ok bool, err error)
 
 	// done is closed when the hub stops serving (Shutdown).
 	ctx    context.Context
@@ -151,6 +156,7 @@ func (s *Server) StandbyChanged(aid string) { s.chans.push.recheck(aid) }
 // queued mail drains (3.1.3, 3.3.6; N-4, N-13).
 func (s *Server) SetStandbyMailboxes(lookup func(aid string) (kel []byte, ok bool, err error)) {
 	s.chans.standby = lookup
+	s.chans.standbyCheck = nil
 }
 
 // ShutdownChannels ends the push and watch connections and the long polls

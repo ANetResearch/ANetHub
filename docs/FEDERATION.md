@@ -134,15 +134,17 @@ once per UTC day, refreshes these values and writes only what changed. Nothing e
 
 The identities of one witness hub may hold at most max(10,000, 200,000 / *n*) rows, where *n* is the number
 of other roster hubs with the role `mailbox`, and their key histories at most 8 KiB per row of that share
-on average; the hub as a whole holds at most 200,000 rows and 200,000 times 8 KiB of key histories. The
+on average; the hub as a whole holds at most 200,000 rows and 200,000 times 8 KiB of key histories. Every
+write that lengthens a row's key history is charged to these budgets: a registration past them is
+refused `standby_full`, and a key-history push past them is not taken. The
 specification gives no values for these bounds; they are proposed here.
 
 ### Effects
 
 - The standby identity is authenticated for `poll`, `ack`, `push` (`sub`), `keys`, `revoke` and
   `peer_token`. When the notice is more than 7 days old, or while the roster no longer lists the row's
-  witness at all, the row is stale: `keys` and `peer_token` are refused 403 `standby_notice_stale`, while
-  draining and revocations stay open.
+  witness at all, the row is stale: `keys` and `peer_token` are refused 403
+  `standby_notice_stale`, while draining and revocations stay open.
 - `poll` answers carry no notice (`key_state_notice_error` `not_witness`). `session` is not offered.
 - The mailbox holds at most 500 rows and 128 MiB (`mailbox_full`). Forwards and local sends to a standby
   identity are checked against its stored mailbox key exactly as for a registered agent.
@@ -150,10 +152,12 @@ specification gives no values for these bounds; they are proposed here.
   drops a key set not signed under the new tip; a deactivation deletes the row with its mailbox. The
   push is answered 404 `unknown_aid` in every case, as for an identity this hub does not know, and it
   never changes the row's witness: only a registration with a notice of the new witness does.
-- Until a signature by a key of the identity has verified, every request about an identity that is not
-  registered here receives the same answer whether or not a standby row exists (401 `unauthorized`,
-  "The signer ... is not registered here"; for a push subscription `unknown_aid`). Reasons that depend
-  on the row, such as `standby_notice_stale`, are given only after that.
+- Until a signature by the identity's current key has verified, every request about an identity that is
+  not registered here receives the same answer whether or not a standby row exists (401 `unauthorized`,
+  "The signer ... is not registered here"; for a push subscription `unknown_aid`), at the same cost: the
+  key is looked up in memory and exactly one signature verification is made in either case, and the row
+  is read only afterwards. Reasons that depend on the row, such as `standby_notice_stale`, are given
+  only after that.
 - Every replacement of the row's key history and every deletion of the row is reported to the push
   channel: a subscription verified against the old row ends with `sub_err` `unauthorized`, or
   `unknown_aid` when the row is gone.

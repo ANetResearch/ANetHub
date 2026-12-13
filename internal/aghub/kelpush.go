@@ -159,7 +159,7 @@ func (s *Server) hKELPush(w http.ResponseWriter, r *http.Request) {
 	if !known {
 		_, err := s.pushStandbyKEL(req.AID, kel)
 		switch {
-		case err == nil, errors.Is(err, errNoKEL), errors.Is(err, ErrKELNotExtended),
+		case err == nil, errors.Is(err, errNoKEL), errors.Is(err, ErrKELNotExtended), errors.Is(err, errStandbyFull),
 			errors.Is(err, identity.ErrEventFromFuture), errors.Is(err, identity.ErrEventTooOld):
 		default:
 			log.Printf("hub: kel:push for a standby mailbox: %s", redactAIDs(err))

@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/ANetResearch/ANetCore/fedroster"
@@ -272,15 +273,42 @@ func (t *standbyTally) add(witness string, rows int, bytes int64) {
 	t.totalBytes += bytes
 }
 
-// admits reports whether a new row of kelBytes bytes for witness stays
-// within the bounds of check 5: MaxStandbyRows and its byte budget for the
-// hub (newRow false: a row moving to witness adds no row to the hub), and
-// witnessCap rows and their byte budget for witness.
-func (t *standbyTally) admits(witness string, kelBytes int64, newRow bool, witnessCap int) bool {
-	if newRow && (t.totalRows >= MaxStandbyRows || t.totalBytes+kelBytes > int64(MaxStandbyRows)*StandbyKELBytesPerRow) {
+// standbyChange is a write of one row as the tally sees it: the row's
+// witness and key-history size after it, and before it (had false: a new
+// row).
+type standbyChange struct {
+	witness  string
+	kelBytes int64
+	had      bool
+	oldWit   string
+	oldBytes int64
+}
+
+// admits reports whether c stays within the bounds of check 5. A new row
+// needs room under MaxStandbyRows; a row new to its witness (new, or moved
+// from another witness) needs room under witnessCap rows; and every write
+// that grows the key-history bytes of the hub or of the witness needs room
+// under their budgets, MaxStandbyRows and witnessCap times
+// StandbyKELBytesPerRow (review M-1, R-1). A write that grows nothing is
+// always admitted.
+func (t *standbyTally) admits(c standbyChange, witnessCap int) bool {
+	hubBudget := int64(MaxStandbyRows) * StandbyKELBytesPerRow
+	witBudget := int64(witnessCap) * StandbyKELBytesPerRow
+	moved := !c.had || c.oldWit != c.witness
+	if !c.had && t.totalRows >= MaxStandbyRows {
 		return false
 	}
-	return t.rows[witness] < witnessCap && t.bytes[witness]+kelBytes <= int64(witnessCap)*StandbyKELBytesPerRow
+	if moved && t.rows[c.witness] >= witnessCap {
+		return false
+	}
+	if delta := c.kelBytes - c.oldBytes; delta > 0 && t.totalBytes+delta > hubBudget {
+		return false
+	}
+	witGrowth := c.kelBytes
+	if !moved {
+		witGrowth = c.kelBytes - c.oldBytes
+	}
+	return witGrowth <= 0 || t.bytes[c.witness]+witGrowth <= witBudget
 }
 
 // standbyWitnessCap is how many standby rows the identities of one witness
@@ -333,6 +361,7 @@ func (s *Store) dropStandbyRow(aid string) error {
 	}
 	s.standbyTally.add(witness, -1, -n)
 	s.standbyIdx.remove(aid)
+	s.standbyTips.remove(aid)
 	return nil
 }
 
@@ -359,13 +388,18 @@ func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys 
 	if err != nil {
 		return false, err
 	}
-	// Check 5: a new row, or a row moving to another witness, within the
-	// bounds of the hub and of the witness (review M-1).
-	if !had || old.Witness != row.Witness {
+	// Check 5: a new row, a row moving to another witness, and a longer
+	// key history, within the bounds of the hub and of the witness
+	// (review M-1, R-1).
+	change := standbyChange{witness: row.Witness, kelBytes: int64(len(row.KEL)), had: had}
+	if had {
+		change.oldWit, change.oldBytes = old.Witness, int64(len(old.KEL))
+	}
+	if !had || old.Witness != row.Witness || change.kelBytes > change.oldBytes {
 		if err := s.standbyTally.ensure(tx); err != nil {
 			return false, err
 		}
-		if !s.standbyTally.admits(row.Witness, int64(len(row.KEL)), !had, witnessCap) {
+		if !s.standbyTally.admits(change, witnessCap) {
 			return false, errStandbyFull
 		}
 	}
@@ -444,6 +478,9 @@ func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys 
 	}
 	if !had {
 		s.standbyIdx.insert(row.AID)
+	}
+	if kelChanged {
+		s.standbyTips.set(row.AID, kel)
 	}
 	return kelChanged, nil
 }
@@ -525,6 +562,7 @@ func (s *Store) deleteStandbys(aids []string) (pending int, deleted []string, er
 	s.mu.Unlock()
 	for _, aid := range deleted {
 		s.standbyIdx.remove(aid)
+		s.standbyTips.remove(aid)
 	}
 	if len(deleted) > 0 {
 		s.revoked.forget()
@@ -595,6 +633,20 @@ func (s *Server) pushStandbyKEL(aid string, kel []identity.SignedEvent) (KELPush
 		st.mu.Unlock()
 		return res, err
 	}
+	if last.Event.Type != identity.Deactivation {
+		// The longer history is charged to the witness's share like a
+		// registration's (review R-1); past it the push is not taken.
+		roster, _ := s.usableRoster()
+		if err := st.standbyTally.ensure(tx); err != nil {
+			st.mu.Unlock()
+			return res, err
+		}
+		c := standbyChange{witness: row.Witness, kelBytes: int64(len(raw)), had: true, oldWit: row.Witness, oldBytes: int64(len(row.KEL))}
+		if !st.standbyTally.admits(c, standbyWitnessCapOf(roster, s.hubAID)) {
+			st.mu.Unlock()
+			return res, errStandbyFull
+		}
+	}
 	if last.Event.Type == identity.Deactivation {
 		tx.Rollback()
 		st.mu.Unlock()
@@ -625,6 +677,7 @@ func (s *Server) pushStandbyKEL(aid string, kel []identity.SignedEvent) (KELPush
 		return res, err
 	}
 	st.standbyTally.add(row.Witness, 0, int64(len(raw))-int64(len(row.KEL)))
+	st.standbyTips.set(aid, kel)
 	st.mu.Unlock()
 	s.standbyChanged(aid)
 	return res, nil
@@ -1066,46 +1119,150 @@ func refuseNotRegistered(w http.ResponseWriter, aid string) {
 		Error: "The signer " + aid + " is not registered here; register first."})
 }
 
-// standbySigned looks up aid's standby row and checks that sig over pre is
-// a signature by a key of the row's key history (plausibleSignature). When
-// there is no row it makes one Ed25519 verification under a fixed key, so
-// that both cases cost the same; it reports false in both. Only a caller
-// that holds a key of the identity gets past it.
+// standbySigned checks that sig over pre is a signature by the current
+// key of aid's standby row, at key-state seq the row's tip, and then reads
+// the row. The check reads no row and decodes no key history: it looks the
+// key up in memory (standbyTips) and makes exactly one Ed25519
+// verification, under equalVerifyKey, which nothing verifies under, when
+// there is no row, the seq is another or the identity is deactivated. Both
+// cases thus cost the same (review H-1, R-2); only a caller that holds the
+// identity's current key gets past it.
 func (s *Server) standbySigned(aid string, seq uint64, pre, sig []byte) (row *StandbyRow, kel []identity.SignedEvent, ok bool, err error) {
-	row, found, err := s.store.Standby(aid)
+	tip, found, err := s.store.standbyTipOf(aid)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if found {
-		kel, err = identity.UnmarshalKEL(row.KEL)
-		if err != nil {
-			kel = nil
-		}
+	usable := found && tip.seq == seq && len(tip.key) == ed25519.PublicKeySize
+	key := equalVerifyKey
+	if usable {
+		key = tip.key
 	}
-	if !standbyKeyVerifies(kel, seq, pre, sig) {
+	if verified := verifyEd25519(key, pre, sig); !verified || !usable {
+		return nil, nil, false, nil
+	}
+	row, found, err = s.store.Standby(aid)
+	if err != nil || !found {
+		return nil, nil, false, err
+	}
+	if kel, err = identity.UnmarshalKEL(row.KEL); err != nil {
 		return nil, nil, false, nil
 	}
 	return row, kel, true, nil
 }
 
-// standbyKeyVerifies is plausibleSignature at one cost for every caller:
-// exactly one Ed25519 verification, under the key kel names at key-state
-// seq or, when there is none (no row, a seq beyond the history, a
-// deactivated state), under equalVerifyKey, which nothing verifies under.
-func standbyKeyVerifies(kel []identity.SignedEvent, seq uint64, pre, sig []byte) bool {
-	var key []byte
-	if seq < uint64(len(kel)) && kel[seq].Event.Type != identity.Deactivation {
-		for _, se := range kel[:seq+1] {
-			if t := se.Event.Type; (t == identity.Inception || t == identity.Rotation) && len(se.Event.Keys) > 0 {
-				key = se.Event.Keys[0]
+// standbySubKEL is the signature check of a sub for an AID not registered
+// here, and then the key history of its standby row: standbySigned (through
+// the push channel's seam, standbyCheck) when the store's rows are in use,
+// as initH2 installs; otherwise, for standby mailboxes installed with
+// SetStandbyMailboxes alone, against what that lookup answers, with one
+// Ed25519 verification in either case .
+func (s *Server) standbySubKEL(aid string, seq uint64, pre, sig []byte) ([]byte, bool, error) {
+	if s.chans.standbyCheck != nil {
+		return s.chans.standbyCheck(aid, seq, pre, sig)
+	}
+	var raw []byte
+	var kel []identity.SignedEvent
+	if s.chans.standby != nil {
+		k, found, err := s.chans.standby(aid)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			if decoded, err := identity.UnmarshalKEL(k); err == nil {
+				raw, kel = k, decoded
 			}
 		}
 	}
-	if len(key) != ed25519.PublicKeySize {
-		_ = verifyEd25519(equalVerifyKey, pre, sig)
-		return false
+	t := tipOf(kel)
+	usable := len(kel) > 0 && t.seq == seq && len(t.key) == ed25519.PublicKeySize
+	key := equalVerifyKey
+	if usable {
+		key = t.key
 	}
-	return verifyEd25519(key, pre, sig)
+	if verified := verifyEd25519(key, pre, sig); !verified || !usable {
+		return nil, false, nil
+	}
+	return raw, true, nil
+}
+
+// standbyTip is what the signature check of a standby AID needs before its
+// row is read: the key-state seq of the tip of the row's key history and
+// its signing key (nil after a deactivation).
+type standbyTip struct {
+	seq uint64
+	key ed25519.PublicKey
+}
+
+// tipOf is the standbyTip of kel.
+func tipOf(kel []identity.SignedEvent) standbyTip {
+	t := standbyTip{seq: uint64(len(kel)) - 1}
+	if len(kel) == 0 || kel[len(kel)-1].Event.Type == identity.Deactivation {
+		return t
+	}
+	for _, se := range kel {
+		if ty := se.Event.Type; (ty == identity.Inception || ty == identity.Rotation) && len(se.Event.Keys) > 0 {
+			t.key = se.Event.Keys[0]
+		}
+	}
+	return t
+}
+
+// standbyTips is the standbyTip of every standby row, in memory, built from
+// mailbox_standby at its first use and then kept by every write of a row's
+// key history and every deletion (set, remove). A row of an AID registered
+// here meanwhile stays in it; standbySigned reads the row after the
+// signature, which finds none for such an AID.
+type standbyTips struct {
+	mu    sync.Mutex
+	built bool
+	m     map[string]standbyTip
+}
+
+func (x *standbyTips) set(aid string, kel []identity.SignedEvent) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.built {
+		x.m[aid] = tipOf(kel)
+	}
+}
+
+func (x *standbyTips) remove(aid string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.built {
+		delete(x.m, aid)
+	}
+}
+
+// standbyTipOf is the standbyTip of aid's standby row, if there is one.
+func (s *Store) standbyTipOf(aid string) (standbyTip, bool, error) {
+	x := &s.standbyTips
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.built {
+		rows, err := s.db.Query(`SELECT aid, kel FROM mailbox_standby`)
+		if err != nil {
+			return standbyTip{}, false, err
+		}
+		m := map[string]standbyTip{}
+		for rows.Next() {
+			var a string
+			var raw []byte
+			if err := rows.Scan(&a, &raw); err != nil {
+				rows.Close()
+				return standbyTip{}, false, err
+			}
+			if kel, err := identity.UnmarshalKEL(raw); err == nil {
+				m[a] = tipOf(kel)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return standbyTip{}, false, err
+		}
+		x.m, x.built = m, true
+	}
+	t, ok := x.m[aid]
+	return t, ok, nil
 }
 
 // standbyActions are the signed actions a standby AID may take here
@@ -1174,23 +1331,16 @@ func (s *Server) verifyStandbySub(f *subFrame, nonce []byte, aid, authority stri
 	if err != nil {
 		return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
 	}
-	var kelBytes []byte
-	var kel []identity.SignedEvent
-	if s.chans.standby != nil {
-		k, found, err := s.chans.standby(aid)
-		if err != nil {
-			return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
-		}
-		if found {
-			if kel, err = identity.UnmarshalKEL(k); err == nil {
-				kelBytes = k
-			} else {
-				kel = nil
-			}
-		}
+	kelBytes, ok, err := s.standbySubKEL(aid, a.Seq, pre, sig)
+	if err != nil {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
 	}
-	if !standbyKeyVerifies(kel, a.Seq, pre, sig) {
+	if !ok {
 		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnknownAID}
+	}
+	kel, err := identity.UnmarshalKEL(kelBytes)
+	if err != nil {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
 	}
 	now := time.Now().UnixMilli()
 	if !rc1InWindow(a.TS, now) {

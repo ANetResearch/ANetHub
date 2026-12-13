@@ -2,6 +2,7 @@ package aghub
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -841,15 +842,114 @@ func TestStandbyWitnessCap(t *testing.T) {
 	var tl standbyTally
 	tl.built, tl.rows, tl.bytes = true, map[string]int{}, map[string]int64{}
 	tl.add("w", 2, 2*StandbyKELBytesPerRow)
-	if tl.admits("w", 1, true, 2) || !tl.admits("v", 1, true, 2) {
+	newRow := func(w string, n int64) standbyChange { return standbyChange{witness: w, kelBytes: n} }
+	if tl.admits(newRow("w", 1), 2) || !tl.admits(newRow("v", 1), 2) {
 		t.Fatal("row cap of a witness")
 	}
-	if tl.admits("v", 2*StandbyKELBytesPerRow+1, true, 2) {
+	if tl.admits(newRow("v", 2*StandbyKELBytesPerRow+1), 2) {
 		t.Fatal("byte budget of a witness")
+	}
+	// Review R-1: a longer key history of an existing row is charged too;
+	// an equal or shorter one never is.
+	grow := standbyChange{witness: "w", kelBytes: 100, had: true, oldWit: "w", oldBytes: 50}
+	if tl.admits(grow, 2) {
+		t.Fatal("growth past the witness's byte budget")
+	}
+	if !tl.admits(grow, 3) {
+		t.Fatal("growth within the witness's byte budget")
+	}
+	if !tl.admits(standbyChange{witness: "w", kelBytes: 50, had: true, oldWit: "w", oldBytes: 50}, 2) {
+		t.Fatal("a write that grows nothing")
 	}
 	tl.add("w", -2, -2*StandbyKELBytesPerRow)
 	if len(tl.rows) != 0 || tl.totalRows != 0 || tl.totalBytes != 0 {
 		t.Fatalf("tally after removal: %+v", tl)
+	}
+}
+
+// Review R-1: every write that lengthens a row's key history is charged to
+// its witness's byte budget, a registration (refused standby_full) and a
+// key-history push (not taken, still answered unknown_aid) alike.
+func TestStandbyKELGrowthBudget(t *testing.T) {
+	_, h, s, _ := standbyNet(t)
+	standbyWitnessCapOf = func(*fedroster.Roster, string) int { return 1 }
+	t.Cleanup(func() { standbyWitnessCapOf = standbyWitnessCap })
+	a := h.witnessedAgent()
+	s.registerStandby(t, h, a)
+	short, _, _ := s.store.StandbyKEL(a.aid)
+	base := s.clock().UnixMilli()
+	for i := 1; len(standbyKELOf(t, a.c)) <= StandbyKELBytesPerRow; i++ {
+		if err := identitytest.Rotate(a.c, uint64(base+int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := h.pushKEL(t, a.c); code != http.StatusOK {
+		t.Fatalf("KEL push to the home: %d", code)
+	}
+	h.publish1(a)
+	body := standbyJSON(t, h, a, a.c.KEL(), h.noticeOf(a), s.storedKeySeq(a.aid))
+	rec := s.rootServe(s.standbyReq(a.aid, a.c, body, 4), standbyIP())
+	if rec.Code != http.StatusInsufficientStorage || reasonOf(rec) != string(wire3.ReasonStandbyFull) {
+		t.Fatalf("a registration growing the history past the witness's budget: %d %s", rec.Code, rec.Body)
+	}
+	if code := s.pushKEL(t, a.c); code != http.StatusNotFound {
+		t.Fatalf("a KEL push past the budget: %d", code)
+	}
+	if kel, _, _ := s.store.StandbyKEL(a.aid); !bytes.Equal(kel, short) {
+		t.Fatal("a key history past the witness's budget was taken")
+	}
+	s.checkStandbyTally(t)
+	// Within the budget the same push is taken.
+	standbyWitnessCapOf = func(*fedroster.Roster, string) int { return 4 }
+	if code := s.pushKEL(t, a.c); code != http.StatusNotFound {
+		t.Fatalf("a KEL push within the budget: %d", code)
+	}
+	if kel, _, _ := s.store.StandbyKEL(a.aid); !bytes.Equal(kel, standbyKELOf(t, a.c)) {
+		t.Fatal("a key history within the witness's budget was not taken")
+	}
+	s.checkStandbyTally(t)
+}
+
+// Review R-2: the signature check of a standby AID reads no row and decodes
+// no key history, and makes exactly one Ed25519 verification, with a row
+// and without; the row is read only after the signature verified.
+func TestStandbySignatureCheckReadsNoRow(t *testing.T) {
+	_, h, s, _ := standbyNet(t)
+	with := h.witnessedAgent()
+	s.registerStandby(t, h, with)
+	without := h.witnessedAgent()
+	pre := []byte("a preimage")
+	bad := make([]byte, 64)
+	if _, _, ok, err := s.srv.standbySigned(without.aid, 0, pre, bad); ok || err != nil {
+		t.Fatalf("first check: %v %v", ok, err)
+	}
+	// Without the table, any read of a row would fail the check.
+	if _, err := s.store.db.Exec(`ALTER TABLE mailbox_standby RENAME TO mailbox_standby_away`); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	verifyEd25519 = func(pub ed25519.PublicKey, msg, sig []byte) bool { n++; return ed25519.Verify(pub, msg, sig) }
+	t.Cleanup(func() { verifyEd25519 = ed25519.Verify })
+	_, seq := with.c.Sign(pre)
+	otherSig, _ := without.c.Sign(pre)
+	for _, aid := range []string{with.aid, without.aid} {
+		for _, c := range []struct {
+			seq uint64
+			sig []byte
+		}{{seq, bad}, {seq, otherSig}, {seq + 1, bad}} {
+			n = 0
+			if _, _, ok, err := s.srv.standbySigned(aid, c.seq, pre, c.sig); ok || err != nil || n != 1 {
+				t.Fatalf("a bad signature for %s at seq %d: ok %v, err %v, %d verifications", aid, c.seq, ok, err, n)
+			}
+		}
+	}
+	if _, err := s.store.db.Exec(`ALTER TABLE mailbox_standby_away RENAME TO mailbox_standby`); err != nil {
+		t.Fatal(err)
+	}
+	sig, seq := with.c.Sign(pre)
+	n = 0
+	if row, kel, ok, err := s.srv.standbySigned(with.aid, seq, pre, sig); !ok || err != nil || row == nil || len(kel) == 0 || n != 1 {
+		t.Fatalf("the identity's own signature: ok %v, err %v, %d verifications", ok, err, n)
 	}
 }
 

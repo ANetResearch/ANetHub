@@ -47,6 +47,13 @@ func (s *Server) routesH2(mux *http.ServeMux) {
 func (s *Server) initH2() {
 	s.h2 = newH2State()
 	s.SetStandbyMailboxes(s.store.StandbyKEL)
+	s.chans.standbyCheck = func(aid string, seq uint64, pre, sig []byte) ([]byte, bool, error) {
+		row, _, ok, err := s.standbySigned(aid, seq, pre, sig)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		return row.KEL, true, nil
+	}
 	s.store.OnDeregistered(func(aid string) {
 		if err := s.store.dropStandbyRow(aid); err != nil {
 			log.Printf("hub: dropping the standby row of a deregistered agent: %v", err)

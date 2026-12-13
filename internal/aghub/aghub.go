@@ -205,6 +205,9 @@ type Store struct {
 	// standbyTally counts the standby rows and their key-history bytes per
 	// witness hub, under mu (standby.go).
 	standbyTally standbyTally
+	// standbyTips is the current key of every standby row, for the
+	// signature check before a row is read (standby.go).
+	standbyTips standbyTips
 }
 
 // kelHooks are the callbacks a Store runs after it stored new key events of
