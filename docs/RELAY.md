@@ -49,9 +49,22 @@ past a bound is closed at once, before the TLS handshake.
 | Total | the process's descriptor limit less 8,192 | every connection of the listener, established or not |
 | Per source address | 32 | connections that are not established WebSockets |
 | Per IPv4 /24 or IPv6 /48 | 256 | the same |
+| Unauthenticated relay connections per source address | 8 (further upgrades receive 503) | `/relay` connections upgraded but not yet authenticated |
+| Unauthenticated relay connections per IPv4 /24 or IPv6 /48 | 32 | the same |
 
-A connection leaves the per-address and per-network counts when it is upgraded to a relay, push or watch
-session; established sessions are bounded by `--relay-max-clients` and the channel budgets (docs/PUSH.md).
+A push or watch connection leaves the per-address and per-network counts when it is upgraded; established
+sessions are bounded by `--relay-max-clients` and the channel budgets (docs/PUSH.md). A `/relay`
+connection is upgraded before the relay authenticates it, and until then it holds one of the relay's 256
+unauthenticated places; it therefore stays in those counts, and in the smaller unauthenticated share, until
+the relay's access decision has run, and it is closed when it has not authenticated within 10 seconds. One
+address can hold at most 8 of the 256 places, and one network 32.
+
+Two residuals are accepted. The bounds refuse rather than evict: one party behind a shared IPv4 address
+(carrier NAT, an office) that keeps 32 connections each making a request every 30 seconds, or eight
+addresses of one /24 that keep 256, shut the other clients of that address or network out of 8443 for as
+long as it does so; clients elsewhere are not affected, and push and watch remain reachable on 443. And the
+total can be filled from about 330 IPv4 /24s or IPv6 /48s, which then refuses new connections while
+leaving the reserve to the rest of the hub.
 The reserve of 8,192 descriptors is left to the API listener, the database, federation and QAD, so that the
 edge cannot exhaust the descriptors the rest of the hub needs. The unit sets `LimitNOFILE=262144`, above the
 budgets held at once (50,000 push, 100,000 watch, 20,000 relay clients) and the reserve.
@@ -90,7 +103,10 @@ The relay server is go-iroh's (ANet fork, patches F1 and F8). The hub configures
   addressed to it, or its next ping, makes the relay ask again; a refusal drops the frame and ends the
   session (`relay_expired`). An admission extended in the meantime continues without a reconnect. An
   endpoint whose admission has ended therefore neither sends nor receives another datagram, whether or
-  not the sweep (every 30 seconds) has reached it.
+  not the sweep (every 30 seconds) has reached it. One residual is accepted: a session keeps the latest
+  `exp` of its rows as its end, so when the row with that `exp` is withdrawn while an earlier-ending row
+  still admits the endpoint, frames pass after the earlier row's `exp` until the next sweep, at most
+  30 seconds; any removal after that point ends the session.
 - **Ending sessions.** Every removal (a ban, a withdrawal, an origin's withdrawal, a complete set or a
   roster change that removes a propagated row, the expiry of a row) ends the endpoint's live relay
   session at once (`Server.Disconnect`) when no row admits it afterwards, whatever the table held before.
@@ -316,6 +332,7 @@ The hub logs one line of relay counters every hour; `aghub.Server.AdmissionCount
 | `edge_cert_reloads`, `edge_cert_reload_failures` | Certificate reloads and failed reloads |
 | `edge_conns`, `edge_conns_pending` | Open connections of the edge listener; those not established WebSockets |
 | `edge_refused_total`, `edge_refused_pending` | Connections closed at the total; at the per-address or per-network bound |
+| `edge_relay_unauthenticated`, `edge_refused_relay_auth`, `edge_relay_auth_timeouts` | Upgraded relay connections not yet authenticated; upgrades refused at their share (503); closed for not authenticating within 10 seconds |
 | `peer_tokens_issued`, `peer_tokens_refused` | Tokens issued; issuance requests refused |
 | `peer_admissions`, `peer_withdrawals` | Redemptions and withdrawals |
 | `peer_admit_refused_<reason>` | Refusals of the admission routes, by reason |
