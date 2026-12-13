@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -170,6 +171,17 @@ func TestTheUnitStartsTheEdge(t *testing.T) {
 		if !strings.Contains(unit, want) {
 			t.Errorf("the unit lacks %q", want)
 		}
+	}
+	// Review M-2: the descriptor limit holds the budgets the hub keeps at
+	// once, with the edge's reserve of 8,192 for the rest of the process.
+	var nofile int
+	for _, line := range strings.Split(unit, "\n") {
+		if v, ok := strings.CutPrefix(line, "LimitNOFILE="); ok {
+			nofile, _ = strconv.Atoi(v)
+		}
+	}
+	if need := *f.pushMax + *f.watchMax + *f.edge.maxClients + 8192; nofile < need {
+		t.Errorf("LimitNOFILE=%d is below the budgets and the reserve, %d", nofile, need)
 	}
 }
 

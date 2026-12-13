@@ -65,9 +65,15 @@ const (
 	// DefaultCertReload is how often the certificate files are read again
 	// besides on SIGHUP (4.3.1: every 12 hours).
 	DefaultCertReload = 12 * time.Hour
-	// readHeaderTimeout bounds the headers of a request, as on the API
-	// listener (SSR-H16).
+	// readHeaderTimeout bounds the TLS handshake and the headers of a
+	// request, as on the API listener (SSR-H16).
 	readHeaderTimeout = 10 * time.Second
+	// idleTimeout closes a keep-alive connection that sends no request for
+	// this long (review M-2); an upgraded connection is not affected.
+	idleTimeout = 30 * time.Second
+	// maxHeaderBytes bounds the request headers; the edge's requests are
+	// WebSocket upgrades and probes.
+	maxHeaderBytes = 64 << 10
 )
 
 // Config configures an Edge.
@@ -106,6 +112,18 @@ type Config struct {
 	// QADConfig adjusts the QAD bounds (tests); its GetCertificate is
 	// always Certs'.
 	QADConfig qad.Config
+	// MaxConns bounds the edge's connections in total; zero takes the
+	// process's descriptor limit less a reserve of 8,192 for the rest of
+	// the hub. MaxPendingPerAddr and MaxPendingPerNet bound the
+	// connections of one source address and of one IPv4 /24 or IPv6 /48
+	// that are not established WebSockets; zero takes
+	// DefaultMaxPendingPerAddr and DefaultMaxPendingPerNet.
+	MaxConns          int
+	MaxPendingPerAddr int
+	MaxPendingPerNet  int
+	// IdleTimeout overrides the 30 seconds after which a keep-alive
+	// connection without a request is closed (tests).
+	IdleTimeout time.Duration
 }
 
 // Edge is a running edge listener.
@@ -115,6 +133,7 @@ type Edge struct {
 	srv   *http.Server
 	ln    net.Listener
 	qad   *qad.Server
+	conns *connLimiter
 	done  chan struct{}
 
 	mu      sync.Mutex
@@ -149,6 +168,18 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.InboundRate == 0 {
 		cfg.InboundRate = DefaultInboundRate
 	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = defaultMaxConns()
+	}
+	if cfg.MaxPendingPerAddr <= 0 {
+		cfg.MaxPendingPerAddr = DefaultMaxPendingPerAddr
+	}
+	if cfg.MaxPendingPerNet <= 0 {
+		cfg.MaxPendingPerNet = DefaultMaxPendingPerNet
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = idleTimeout
+	}
 	access := relayserver.WithAccessControl(func(_ context.Context, id key.EndpointID) error {
 		b := id.Bytes()
 		if cfg.Admitted(b[:]) {
@@ -176,7 +207,10 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.UnsolicitedLimit != 0 || cfg.UnsolicitedWindow != 0 {
 		opts = append(opts, relayserver.WithUnsolicitedLimit(cfg.UnsolicitedLimit, cfg.UnsolicitedWindow))
 	}
-	e := &Edge{cfg: cfg, relay: relayserver.NewWithOptions(opts...), done: make(chan struct{})}
+	e := &Edge{
+		cfg: cfg, relay: relayserver.NewWithOptions(opts...), done: make(chan struct{}),
+		conns: newConnLimiter(cfg.MaxConns, cfg.MaxPendingPerAddr, cfg.MaxPendingPerNet),
+	}
 	if err := e.relay.SetRelayURLs(u); err != nil {
 		return nil, fmt.Errorf("edge: --relay-url: %w", err)
 	}
@@ -235,13 +269,16 @@ func (e *Edge) Serve(ln net.Listener) error {
 	e.srv = &http.Server{
 		Handler:           e.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       e.cfg.IdleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+		ConnState:         e.conns.connState,
 		// HTTP/1.1 only: no HTTP/2 over TLS.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		// No access log, and no TLS handshake or protocol error naming a
 		// client address in the hub's log.
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
-	tl := tls.NewListener(ln, e.tlsConfig())
+	tl := tls.NewListener(&limitedListener{Listener: ln, l: e.conns}, e.tlsConfig())
 	go func() {
 		defer close(e.done)
 		if err := e.srv.Serve(tl); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -308,9 +345,15 @@ func (e *Edge) Counters() map[string]int64 {
 		"relay_dropped":             int64(r["datagrams_dropped"]),
 		"relay_unsolicited_dropped": int64(r["datagrams_unsolicited_dropped"]),
 		"relay_inbound_dropped":     int64(r["datagrams_inbound_dropped"]),
+		"edge_conns":                0,
+		"edge_conns_pending":        0,
+		"edge_refused_total":        e.conns.refusedTotal.Load(),
+		"edge_refused_pending":      e.conns.refusedPending.Load(),
 		"edge_cert_reloads":         e.cfg.Certs.reloads.Load(),
 		"edge_cert_reload_failures": e.cfg.Certs.failed.Load(),
 	}
+	open, pending := e.conns.counts()
+	out["edge_conns"], out["edge_conns_pending"] = int64(open), int64(pending)
 	if e.qad != nil {
 		q := e.qad.Snapshot()
 		out["qad_reports"] = int64(q["connections_accepted"])

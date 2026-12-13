@@ -1,0 +1,152 @@
+package edge_test
+
+import (
+	"bufio"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/ANetResearch/ANetHub/internal/edge"
+	"github.com/ANetResearch/ANetHub/internal/edge/edgetest"
+)
+
+// closedAtOnce reports whether the edge closed c without a TLS handshake:
+// a read returns EOF (or a reset) instead of waiting.
+func closedAtOnce(t *testing.T, c net.Conn) bool {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, err := c.Read(make([]byte, 1))
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return false
+	}
+	return err != nil
+}
+
+func dialFrom(t *testing.T, local, addr string) net.Conn {
+	t.Helper()
+	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(local)}}
+	c, err := d.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial from %s: %v", local, err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// Review M-2: connections that are not established WebSockets are bounded
+// per source address and per IPv4 /24; a connection past a bound is closed
+// at once. Established relay sessions leave those counts.
+func TestEdgeBoundsPendingConnectionsPerSource(t *testing.T) {
+	te := newTestEdge(t, func(c *edge.Config) { c.MaxPendingPerAddr = 2; c.MaxPendingPerNet = 3 })
+	addr := te.e.Addr().String()
+	ctx := testCtx(t, 15*time.Second)
+
+	// Relay sessions from 127.0.0.1, more than the address's bound: each
+	// counts only until it is upgraded.
+	for i := 0; i < 4; i++ {
+		te.connected(ctx)
+	}
+	a1, a2 := dialFrom(t, "127.0.0.1", addr), dialFrom(t, "127.0.0.1", addr)
+	a3 := dialFrom(t, "127.0.0.1", addr)
+	if closedAtOnce(t, a1) || closedAtOnce(t, a2) {
+		t.Fatal("a connection within the address's bound was closed")
+	}
+	if !closedAtOnce(t, a3) {
+		t.Fatal("a third pending connection from one address was kept")
+	}
+	b1, b2 := dialFrom(t, "127.0.0.2", addr), dialFrom(t, "127.0.0.2", addr)
+	if closedAtOnce(t, b1) {
+		t.Fatal("another address's first connection was closed")
+	}
+	if !closedAtOnce(t, b2) {
+		t.Fatal("a fourth pending connection from one /24 was kept")
+	}
+	if c := dialFrom(t, "127.0.1.1", addr); closedAtOnce(t, c) {
+		t.Fatal("a connection from another /24 was closed")
+	}
+	// Closing pending connections frees their places.
+	a1.Close()
+	waitCounter(t, te, "edge_conns_pending", 3)
+	if c := dialFrom(t, "127.0.0.1", addr); closedAtOnce(t, c) {
+		t.Fatal("a freed place was not given again")
+	}
+	got := te.e.Counters()
+	if got["edge_refused_pending"] != 2 || got["edge_refused_total"] != 0 || got["relay_clients"] != 4 {
+		t.Fatalf("counters %v", got)
+	}
+}
+
+// The total bounds every connection, established or not.
+func TestEdgeBoundsConnectionsInTotal(t *testing.T) {
+	te := newTestEdge(t, func(c *edge.Config) { c.MaxConns = 3 })
+	addr := te.e.Addr().String()
+	ctx := testCtx(t, 15*time.Second)
+	sessions := []interface{ Close() }{te.connected(ctx), te.connected(ctx)}
+	p := dialFrom(t, "127.0.0.1", addr)
+	if closedAtOnce(t, p) {
+		t.Fatal("the third connection was closed")
+	}
+	if c := dialFrom(t, "127.0.0.3", addr); !closedAtOnce(t, c) {
+		t.Fatal("a connection past the total was kept")
+	}
+	if _, err := te.dial(ctx, newKey(t), edgetest.Options{}); err == nil {
+		t.Fatal("a relay session past the total was established")
+	}
+	sessions[0].Close()
+	waitCounter(t, te, "edge_conns", 2)
+	if c := dialFrom(t, "127.0.0.3", addr); closedAtOnce(t, c) {
+		t.Fatal("the place of a closed session was not given again")
+	}
+	if got := te.e.Counters()["edge_refused_total"]; got < 2 {
+		t.Fatalf("edge_refused_total %d", got)
+	}
+}
+
+// A keep-alive connection that sends no further request is closed after the
+// idle timeout.
+func TestEdgeClosesIdleConnections(t *testing.T) {
+	te := newTestEdge(t, func(c *edge.Config) { c.IdleTimeout = 300 * time.Millisecond })
+	c, err := tls.Dial("tcp", te.e.Addr().String(), te.tlsConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	req, _ := http.NewRequest(http.MethodGet, te.url+"ping", nil)
+	if err := req.Write(c); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ping: %v %v", resp, err)
+	}
+	resp.Body.Close()
+	waitCounter(t, te, "edge_conns", 1)
+	start := time.Now()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("the idle connection: %v", err)
+	}
+	t.Logf("idle connection closed %v after its last request", time.Since(start).Round(10*time.Millisecond))
+	waitCounter(t, te, "edge_conns", 0)
+}
+
+func waitCounter(t *testing.T, te *testEdge, name string, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := te.e.Counters()[name]
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s = %d, want %d", name, got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

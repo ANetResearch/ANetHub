@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"database/sql"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -145,7 +146,13 @@ func TestRelayTenThousandClients(t *testing.T) {
 			var err error
 			for try := 0; try < 3; try++ {
 				dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
-				c, err = edgetest.Dial(dctx, relayURL, keys[i], opts)
+				// Each client from its own loopback address, 250 to an
+				// IPv4 /24, as from many hosts: the edge bounds the
+				// connections of one address and one /24 that are not
+				// yet established.
+				o := opts
+				o.LocalAddr = fmt.Sprintf("127.1.%d.%d", i/250, i%250+1)
+				c, err = edgetest.Dial(dctx, relayURL, keys[i], o)
 				dcancel()
 				if err == nil {
 					break

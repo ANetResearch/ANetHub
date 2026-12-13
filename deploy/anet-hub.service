@@ -31,7 +31,10 @@ RuntimeDirectory=anet-hub
 RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=5
-LimitNOFILE=65535
+# Descriptors: the budgets held at once (--push-max 50,000, --watch-max 100,000,
+# --relay-max-clients 20,000) plus QAD, the API listener and the database. The edge listener
+# bounds its connections to this limit less 8,192 (docs/RELAY.md, Connection bounds).
+LimitNOFILE=262144
 UMask=0077
 # Sandbox: the hub writes only its data directory.
 NoNewPrivileges=yes

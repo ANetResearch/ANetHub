@@ -62,6 +62,10 @@ type Options struct {
 	// QueueDepth is how many received datagrams the client holds that the
 	// test has not taken (default 4096); further ones are dropped.
 	QueueDepth int
+	// LocalAddr is the source IP address of the connection (a loopback
+	// address other than 127.0.0.1 stands for another host); empty is the
+	// system's choice.
+	LocalAddr string
 }
 
 // Client is one relay client. A goroutine reads its connection (a read
@@ -129,7 +133,12 @@ func Dial(ctx context.Context, relayURL string, key ed25519.PrivateKey, o Option
 		proto = subprotocolV3
 	}
 	dial := strings.Replace(strings.TrimSuffix(relayURL, "/"), "https://", "wss://", 1) + "/" + relayPath
-	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: o.TLS, ForceAttemptHTTP2: false}}
+	tr := &http.Transport{TLSClientConfig: o.TLS, ForceAttemptHTTP2: false}
+	if o.LocalAddr != "" {
+		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(o.LocalAddr)}}
+		tr.DialContext = d.DialContext
+	}
+	hc := &http.Client{Transport: tr}
 	conn, _, err := websocket.Dial(ctx, dial, &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{proto}})
 	if err != nil {
 		return nil, err

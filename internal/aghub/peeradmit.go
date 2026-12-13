@@ -111,8 +111,8 @@ type admitState struct {
 	// the ban sync, which may start before it is installed.
 	disconnect atomic.Pointer[func(endpoint []byte) bool]
 	// hooks, set before serving
-	onLocal    []func(endpoint []byte, exp uint64)
-	onBan      []func(endpoint []byte, until uint64, sources []string)
+	onLocal []func(endpoint []byte, exp uint64)
+	onBan   []func(endpoint []byte, until uint64, sources []string)
 
 	counters admitCounters
 	// maxPerSource is MaxRowsPerSourceHub (a test lowers it).
