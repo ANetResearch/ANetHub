@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -141,13 +142,56 @@ func startEdge(ctx context.Context, f *hubFlags, srv *aghub.Server) (*edge.Edge,
 	return e, nil
 }
 
+// earlyHUP is the SIGHUP channel main opens before anything else
+// (catchHUP); the first handleHUP takes it over.
+var (
+	earlyHUPMu sync.Mutex
+	earlyHUP   chan os.Signal
+)
+
+// catchHUP catches SIGHUP from the start of the process (review L-4): Go's
+// default action for SIGHUP ends the process, and systemd does not restart
+// a hub that a signal ended under Restart=on-failure, so a reload during
+// start-up (the certbot hook's systemctl reload) would stop the hub. A
+// SIGHUP received before handleHUP runs is held and acted on when it does.
+func catchHUP() {
+	earlyHUPMu.Lock()
+	defer earlyHUPMu.Unlock()
+	if earlyHUP == nil {
+		earlyHUP = make(chan os.Signal, 1)
+		signal.Notify(earlyHUP, syscall.SIGHUP)
+	}
+}
+
+// takeEarlyHUP hands the channel of catchHUP to its first caller.
+func takeEarlyHUP() chan os.Signal {
+	earlyHUPMu.Lock()
+	defer earlyHUPMu.Unlock()
+	ch := earlyHUP
+	earlyHUP = nil
+	return ch
+}
+
 // handleHUP reads the certificate again on every SIGHUP (the unit's
-// ExecReload, which the certbot deploy hook runs) until ctx ends. Without an
-// edge listener there is nothing to read, and SIGHUP is only acknowledged in
-// the log, so that a reload never stops the hub.
+// ExecReload, which the certbot deploy hook runs) until ctx ends, including
+// one received since catchHUP and before this call. Without an edge listener
+// there is nothing to read, and SIGHUP is only acknowledged in the log, so
+// that a reload never stops the hub.
 func handleHUP(ctx context.Context, certs *edge.Certs) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
+	if early := takeEarlyHUP(); early != nil {
+		// hup is registered, so SIGHUP stays caught once early stops.
+		signal.Stop(early)
+		select {
+		case sig := <-early:
+			select {
+			case hup <- sig:
+			default: // one is pending already
+			}
+		default:
+		}
+	}
 	go func() {
 		defer signal.Stop(hup)
 		for {

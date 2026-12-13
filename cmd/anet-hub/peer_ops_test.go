@@ -134,3 +134,59 @@ func TestPeerSubcommands(t *testing.T) {
 		})
 	}
 }
+
+// dashedEndpointID is an endpoint ID whose base64url begins with "-" (one in
+// 64 does).
+func dashedEndpointID(t *testing.T) ([]byte, string) {
+	for {
+		ep := newEndpointID(t)
+		if b := wire3.EncodeB64URL(ep); strings.HasPrefix(b, "-") {
+			if _, ok := parseEndpoint(b); ok {
+				return ep, b
+			}
+		}
+	}
+}
+
+// Review L-6: an endpoint ID that begins with "-" is an endpoint, not a
+// flag, before or after --for, after "--", and as the value of
+// --from-report.
+func TestPeerBanEndpointWithLeadingDash(t *testing.T) {
+	dir := hubDir(t)
+	for i, args := range [][]string{
+		{"peer", "ban", "%s"},
+		{"peer", "ban", "%s", "--for", "12h"},
+		{"peer", "ban", "--for", "12h", "%s"},
+		{"peer", "ban", "--", "%s"},
+	} {
+		ep, b64 := dashedEndpointID(t)
+		full := []string{"-data", dir}
+		for _, a := range args {
+			full = append(full, strings.ReplaceAll(a, "%s", b64))
+		}
+		d := 30 * 24 * time.Hour
+		if strings.Contains(strings.Join(args, " "), "12h") {
+			d = 12 * time.Hour
+		}
+		expectOneOf(t, cli(t, "en", full...), "en", "peer.banned", map[string]string{"value": b64}, timeTexts(d))
+		if !bannedAtStart(t, dir, ep) {
+			t.Fatalf("case %d: the ban is not in the database", i)
+		}
+	}
+	ep, b64 := dashedEndpointID(t)
+	store, err := aghub.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(5 * 24 * time.Hour)
+	if _, err := aghub.NewServer(store).StorePeerBanReports("bafyreid2jrb5uddzp3kn4drg3xhthqrfuy3wirbvjlhnpdj5rq4jzm4x7y", [][]byte{ep}, []uint64{uint64(until.UnixMilli())}); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	expectOneOf(t, cli(t, "en", "-data", dir, "peer", "ban", "--from-report", b64), "en", "peer.banned",
+		map[string]string{"value": b64}, timeTexts(5*24*time.Hour))
+	_, other := dashedEndpointID(t)
+	if r := cli(t, "en", "-data", dir, "peer", "ban", "--from-report", b64, other); r.code != 2 {
+		t.Errorf("--from-report with a second endpoint: exit %d", r.code)
+	}
+}

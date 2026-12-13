@@ -91,15 +91,43 @@ func parseEndpoint(s string) ([]byte, bool) {
 	return b, true
 }
 
+// endpointArgs takes out of args the endpoint IDs that begin with "-" (one
+// in 64 does), which the flag parser would read as flags, and returns them
+// apart. A flag's value is left in place, and so is everything after "--".
+func endpointArgs(args []string, valued map[string]bool) (rest, endpoints []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return append(rest, args[i:]...), endpoints
+		case valued[strings.TrimLeft(a, "-")] && !strings.Contains(a, "="):
+			rest = append(rest, a)
+			if i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
+			continue
+		}
+		if _, ok := parseEndpoint(a); ok && strings.HasPrefix(a, "-") {
+			endpoints = append(endpoints, a)
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return rest, endpoints
+}
+
 func runPeerBan(c *console, data string, args []string, use string) int {
 	fs, dataDir := newSubFlags("peer ban", data)
 	var dur banDuration
 	fs.Var(&dur, "for", "how long the ban lasts: days (30d) or a duration (12h)")
 	fromReport := fs.String("from-report", "", "adopt the reports of this endpoint")
+	args, dashed := endpointArgs(args, map[string]bool{"for": true, "from-report": true, "data": true})
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return c.usage(use)
 	}
+	pos = append(dashed, pos...)
 	raw := *fromReport
 	switch {
 	case raw != "" && len(pos) != 0, raw == "" && len(pos) != 1:

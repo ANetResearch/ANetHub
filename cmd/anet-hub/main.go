@@ -280,6 +280,9 @@ func main() {
 	if code, done := beforeServing(f, flag.CommandLine, c); done {
 		os.Exit(code)
 	}
+	// SIGHUP is caught from here on: a reload during start-up waits for
+	// the certificate instead of ending the hub (edge.go, review L-4).
+	catchHUP()
 
 	store, code := openStore(c, *f.data)
 	if store == nil {

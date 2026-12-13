@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"net"
 	"os"
@@ -194,5 +195,67 @@ func TestEdgeFlagsRefusedBeforeServing(t *testing.T) {
 		if r := cli(t, lang, "--edge-listen", ":8443", "--relay-url", "https://hub.example:8443/", "--qad-listen", ":7842"); !r.served || r.code != 0 {
 			t.Errorf("%s: complete edge flags: %+v", lang, r)
 		}
+	}
+}
+
+// Review L-4: a SIGHUP that arrives during start-up, after catchHUP and
+// before the certificate holder exists, neither ends the process (Go's
+// default action) nor is lost: the first handleHUP acts on it.
+func TestSIGHUPDuringStartIsHeld(t *testing.T) {
+	ca, err := edgetest.NewCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile, err := ca.WriteLeaf(dir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, err := edge.LoadCerts(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catchHUP()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil { // this test process, by its own ID
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		earlyHUPMu.Lock()
+		held := earlyHUP != nil && len(earlyHUP) == 1
+		earlyHUPMu.Unlock()
+		if held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the early SIGHUP was not held")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, _, err := ca.WriteLeaf(dir, 3); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handleHUP(ctx, certs)
+	for {
+		c, err := certs.GetCertificate(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(c.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if leaf.SerialNumber.Int64() == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the held SIGHUP did not reload the certificate")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if takeEarlyHUP() != nil {
+		t.Fatal("the early channel was not taken over")
 	}
 }
