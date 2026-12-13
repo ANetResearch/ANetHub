@@ -532,6 +532,13 @@ func TestNoAIDInAdmissionTables(t *testing.T) {
 	if err := a.srv.QueueAdmitWithdrawal("hubX", ep); err != nil {
 		t.Fatal(err)
 	}
+	// Review M-3 (SR-5, N-4): the tables of issuance and redemption keep
+	// no insertion order; they have no rowid.
+	for _, table := range []string{"peer_admit", "peer_token_issued", "peer_token_spent"} {
+		if _, err := a.store.db.Exec(`SELECT rowid FROM ` + table); err == nil || !strings.Contains(err.Error(), "rowid") {
+			t.Errorf("%s has a rowid (%v): a copy keeps the order of its rows", table, err)
+		}
+	}
 	for _, table := range []string{"peer_admit", "peer_token_spent", "peer_token_pub", "peer_ban", "peer_ban_report", "peer_admit_outq"} {
 		rows, err := a.store.db.Query(`SELECT * FROM ` + table)
 		if err != nil {
