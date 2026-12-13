@@ -81,10 +81,11 @@ func (a *admitHub) restart() {
 	if err := a.srv.LoadPeerAdmissions(); err != nil {
 		a.t.Fatal(err)
 	}
-	a.srv.SetRelayDisconnect(func(ep []byte) {
+	a.srv.SetRelayDisconnect(func(ep []byte) bool {
 		a.dmu.Lock()
 		a.ended = append(a.ended, append([]byte(nil), ep...))
 		a.dmu.Unlock()
+		return true
 	})
 }
 

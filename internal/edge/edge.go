@@ -90,9 +90,16 @@ type Config struct {
 	// per 10 seconds.
 	UnsolicitedLimit  int
 	UnsolicitedWindow time.Duration
-	// Admitted is the hub's access decision for an authenticated endpoint
-	// (aghub.Server.PeerAdmitted). Required.
-	Admitted func(endpoint []byte) bool
+	// AdmittedUntil is the hub's access decision for an authenticated
+	// endpoint with the time the admission ends
+	// (aghub.Server.PeerAdmittedUntil). The relay enforces that end at each
+	// frame: once it has passed, the next datagram the endpoint sends or
+	// that is addressed to it makes the relay ask again, and a refusal drops
+	// it and ends the session (fork relayserver.WithAccessExpiry). Admitted
+	// is the decision without an end (tests); one of the two is required,
+	// and AdmittedUntil takes precedence.
+	AdmittedUntil func(endpoint []byte) (time.Time, bool)
+	Admitted      func(endpoint []byte) bool
 	// Push and Watch are the channel handlers (aghub.Server.PushHandler and
 	// WatchHandler); nil leaves the route unserved (404).
 	Push, Watch http.Handler
@@ -123,7 +130,7 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.Certs == nil {
 		return nil, errors.New("edge: no certificate")
 	}
-	if cfg.Admitted == nil {
+	if cfg.Admitted == nil && cfg.AdmittedUntil == nil {
 		return nil, errors.New("edge: no access decision")
 	}
 	u, err := netaddr.ParseRelayURL(cfg.RelayURL)
@@ -142,14 +149,24 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.InboundRate == 0 {
 		cfg.InboundRate = DefaultInboundRate
 	}
-	opts := []relayserver.Option{
-		relayserver.WithAccessControl(func(_ context.Context, id key.EndpointID) error {
+	access := relayserver.WithAccessControl(func(_ context.Context, id key.EndpointID) error {
+		b := id.Bytes()
+		if cfg.Admitted(b[:]) {
+			return nil
+		}
+		return errNotAdmitted
+	})
+	if cfg.AdmittedUntil != nil {
+		access = relayserver.WithAccessExpiry(func(_ context.Context, id key.EndpointID) (time.Time, error) {
 			b := id.Bytes()
-			if cfg.Admitted(b[:]) {
-				return nil
+			if until, ok := cfg.AdmittedUntil(b[:]); ok {
+				return until, nil
 			}
-			return errNotAdmitted
-		}),
+			return time.Time{}, errNotAdmitted
+		})
+	}
+	opts := []relayserver.Option{
+		access,
 		relayserver.WithMinProtocolVersion(relay.ProtocolV3),
 		relayserver.WithRelayURLs(u),
 		relayserver.WithClientRate(cfg.ClientRate),
@@ -245,14 +262,15 @@ func (e *Edge) QADAddr() net.Addr {
 	return e.qad.Addr()
 }
 
-// Disconnect ends every live relay session of endpoint at once (F8). The
-// hub calls it after its access decision stopped admitting the endpoint.
-func (e *Edge) Disconnect(endpoint []byte) {
+// Disconnect ends every live relay session of endpoint at once (F8), and
+// reports whether there was one. The hub calls it after its access decision
+// stopped admitting the endpoint.
+func (e *Edge) Disconnect(endpoint []byte) bool {
 	id, err := key.EndpointIDFromSlice(endpoint)
 	if err != nil {
-		return
+		return false
 	}
-	e.relay.Disconnect(id)
+	return e.relay.Disconnect(id)
 }
 
 // RelayClients is the number of connected relay clients.
@@ -285,6 +303,7 @@ func (e *Edge) Counters() map[string]int64 {
 		"relay_denied":              int64(r["clients_denied"]),
 		"relay_refused_full":        int64(r["clients_refused_full"]),
 		"relay_disconnected":        int64(r["clients_disconnected"]),
+		"relay_expired":             int64(r["clients_expired"]),
 		"relay_datagrams":           int64(r["datagrams_forwarded"]),
 		"relay_dropped":             int64(r["datagrams_dropped"]),
 		"relay_unsolicited_dropped": int64(r["datagrams_unsolicited_dropped"]),

@@ -126,7 +126,7 @@ func startEdge(ctx context.Context, f *hubFlags, srv *aghub.Server) (*edge.Edge,
 	e, err := edge.New(edge.Config{
 		Listen: *f.edge.listen, QADListen: *f.edge.qadListen, Certs: certs, RelayURL: *f.relayURL,
 		ClientRate: *f.edge.clientRate, MaxClients: *f.edge.maxClients, InboundRate: inbound,
-		Admitted: srv.PeerAdmitted, Push: srv.PushHandler(), Watch: srv.WatchHandler(),
+		AdmittedUntil: srv.PeerAdmittedUntil, Push: srv.PushHandler(), Watch: srv.WatchHandler(),
 	})
 	if err != nil {
 		return nil, err

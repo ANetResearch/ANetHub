@@ -223,7 +223,7 @@ func TestRelayAdmissionReachesAnotherHubsRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayURL := "https://" + ln.Addr().String() + "/"
-	e, err := edge.New(edge.Config{Certs: certs, RelayURL: relayURL, Admitted: b.srv0.PeerAdmitted})
+	e, err := edge.New(edge.Config{Certs: certs, RelayURL: relayURL, AdmittedUntil: b.srv0.PeerAdmittedUntil})
 	if err != nil {
 		t.Fatal(err)
 	}

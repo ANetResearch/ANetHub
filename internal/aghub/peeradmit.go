@@ -106,8 +106,11 @@ type admitState struct {
 	// relays lists the roster's relays for GET /v4/relays (routes_h3.go).
 	relays relayLister
 
+	// disconnect ends the live relay sessions of an endpoint and reports
+	// whether there was one (SetRelayDisconnect); read by the janitor and
+	// the ban sync, which may start before it is installed.
+	disconnect atomic.Pointer[func(endpoint []byte) bool]
 	// hooks, set before serving
-	disconnect func(endpoint []byte)
 	onLocal    []func(endpoint []byte, exp uint64)
 	onBan      []func(endpoint []byte, until uint64, sources []string)
 
@@ -142,10 +145,17 @@ func (a *admitState) refused(r wire3.Reason) {
 	v.(*atomic.Int64).Add(1)
 }
 
-// SetRelayDisconnect installs how this hub ends the live relay session of
+// SetRelayDisconnect installs how this hub ends the live relay sessions of
 // an endpoint that stopped being admitted (the relay server's Disconnect,
-// fork patch F8). Call it before serving.
-func (s *Server) SetRelayDisconnect(f func(endpoint []byte)) { s.admit.disconnect = f }
+// fork patch F8); f reports whether there was one. It may be called while
+// the janitor and the ban sync run.
+func (s *Server) SetRelayDisconnect(f func(endpoint []byte) bool) {
+	if f == nil {
+		s.admit.disconnect.Store(nil)
+		return
+	}
+	s.admit.disconnect.Store(&f)
+}
 
 // OnLocalAdmission registers f to be called after every change of a local
 // admission row: exp is the new expiry (ms), 0 when the row is gone
@@ -230,18 +240,26 @@ func (a *admitState) deleteRowLocked(ep endpointKey, origin string) {
 // admittedLocked is the access decision (4.3.2): any row of the endpoint,
 // of any origin, with exp > now, and no active ban.
 func (a *admitState) admittedLocked(ep endpointKey, nowMS int64) bool {
+	_, ok := a.admittedUntilLocked(ep, nowMS)
+	return ok
+}
+
+// admittedUntilLocked is the access decision with its end: the latest exp
+// (ms) of the endpoint's rows with exp > now, when no ban is active.
+func (a *admitState) admittedUntilLocked(ep endpointKey, nowMS int64) (int64, bool) {
 	if !a.loaded {
-		return false
+		return 0, false
 	}
 	if until, ok := a.bans[ep]; ok && until > nowMS {
-		return false
+		return 0, false
 	}
+	var last int64
 	for _, exp := range a.rows[ep] {
-		if exp > nowMS {
-			return true
+		if exp > nowMS && exp > last {
+			last = exp
 		}
 	}
-	return false
+	return last, last > 0
 }
 
 // PeerAdmitted is the relay's access decision for an endpoint whose key the
@@ -257,11 +275,32 @@ func (s *Server) PeerAdmitted(endpoint []byte) bool {
 	return a.admittedLocked(endpointKey(endpoint), s.store.now().UnixMilli())
 }
 
-// endSession ends the live relay session of an endpoint that is no longer
-// admitted.
+// PeerAdmittedUntil is PeerAdmitted with the time the admission ends: the
+// latest exp of the endpoint's rows. The relay enforces it at each frame
+// (fork relayserver.WithAccessExpiry), so an endpoint whose admission has
+// ended neither sends nor receives another datagram, whether or not a
+// removal or the sweep has reached it yet (SR-6).
+func (s *Server) PeerAdmittedUntil(endpoint []byte) (time.Time, bool) {
+	if len(endpoint) != len(endpointKey{}) {
+		return time.Time{}, false
+	}
+	a := s.admit
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.admittedUntilLocked(endpointKey(endpoint), s.store.now().UnixMilli())
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(exp), true
+}
+
+// endSession ends any live relay session of an endpoint that is not
+// admitted. Every removal path calls it when the endpoint is not admitted
+// afterwards, whatever the table held before (SR-6): a session may outlive
+// its admission's exp until the sweep, and a removal inside that window
+// must still end it. It counts only sessions that existed.
 func (s *Server) endSession(ep endpointKey) {
-	if s.admit.disconnect != nil {
-		s.admit.disconnect(ep[:])
+	if f := s.admit.disconnect.Load(); f != nil && (*f)(ep[:]) {
 		s.admit.counters.relayDisconnects.Add(1)
 	}
 }
@@ -622,11 +661,10 @@ func (s *Server) withdrawLocal(ep endpointKey, now time.Time) error {
 	a := s.admit
 	a.mu.Lock()
 	_, had := a.rows[ep][OriginLocal]
-	was := a.admittedLocked(ep, now.UnixMilli())
 	a.deleteRowLocked(ep, OriginLocal)
 	still := a.admittedLocked(ep, now.UnixMilli())
 	a.mu.Unlock()
-	if was && !still {
+	if !still {
 		s.endSession(ep)
 	}
 	if n > 0 || had {
@@ -915,9 +953,8 @@ func (s *Server) ApplyPeerAdmit(source string, endpoints [][]byte, exps []uint64
 	var ended []endpointKey
 	a.mu.Lock()
 	change := func(ep endpointKey, f func()) {
-		was := a.admittedLocked(ep, nowMS)
 		f()
-		if was && !a.admittedLocked(ep, nowMS) {
+		if !a.admittedLocked(ep, nowMS) {
 			ended = append(ended, ep)
 		}
 	}
@@ -1027,9 +1064,8 @@ func (s *Server) DropAdmissionSources(keep func(aid string) bool) error {
 			if _, ok := m[origin]; !ok {
 				continue
 			}
-			was := a.admittedLocked(ep, now)
 			a.deleteRowLocked(ep, origin)
-			if was && !a.admittedLocked(ep, now) {
+			if !a.admittedLocked(ep, now) {
 				ended = append(ended, ep)
 			}
 		}
