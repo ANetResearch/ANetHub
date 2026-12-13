@@ -4,12 +4,13 @@ package main
 // (connectivity v2, 3.4.2, 9.4; owner decision D8).
 //
 //	roster keygen --out <file> [--backup <file.enc>]
-//	roster next --from <roster.json> [--out <file>] [--expires 30d] [--next-key <b64url>|""] [--add <hub JSON>] [--remove <AID>]
+//	roster restore-backup --from <file.enc> --out <file>
+//	roster next --from <roster.json> [--out <file>] [--expires 30d] [--next-key <b64url>|"" | --keep-next-key] [--add <hub JSON>] [--remove <AID>]
 //	roster sign --key <file> <roster.json>
 //	roster verify --pub <b64url> <roster.json> <roster.json.sig>
 //	roster publish <dir>
 //
-// keygen, next, sign and verify need no hub data directory and run on the
+// keygen, restore-backup, next, sign and verify need no hub data directory and run on the
 // owner's Mac (the release builds anet-hub for darwin-arm64). The
 // federation key is generated and kept only there: keygen writes its 32-byte
 // seed with mode 0600 and never over an existing file, and sign refuses a

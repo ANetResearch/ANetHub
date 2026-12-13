@@ -32,12 +32,19 @@ The hub verifies it under its federation key state (`roster-state.json` in the d
 - A roster is accepted only when it verifies under the current key, or under the `next_key` of the held
   roster while that key is pending (from acceptance of the introducing roster until its `expires` plus
   7 days, measured on the hub's clock). A roster signed by a void key is refused (`roster_key_void`).
-- `seq` never decreases; an equal `seq` is accepted only with identical bytes.
+- `seq` never decreases; an equal `seq` is accepted only with identical bytes. A held roster that no longer
+  verifies at start is dropped, but the `seq` the state file names still bounds what is accepted.
 - `internal/fedkeys` carries a key epoch. A binary with a higher epoch discards persisted state and the
   held roster at start.
 
-The hub keeps the held roster in `roster.json` and `roster.json.sig`, and the rosters that introduced a key
-(at most 8) for the `chain` member of its answers.
+`roster-state.json` carries the key state, the held roster with its signature, and the rosters that
+introduced a key (at most 8) for the `chain` member of its answers. It is written as one file, replaced
+atomically, so that an interrupted write never separates the state from its roster. The hub also writes
+`roster.json` and `roster.json.sig` as a copy for the operator; it never reads them.
+
+**Releases with a higher key epoch.** After such a binary is installed, the hub holds no roster and, in
+roster mode, has no peers. The operator publishes the current roster on each hub with
+`anet-hub roster publish` as part of the upgrade; until then the hub serves its own users only.
 
 | Timer | Interval |
 |---|---|
@@ -58,10 +65,11 @@ contacts a network.
 | Command | Effect |
 |---|---|
 | `anet-hub roster keygen --out <file> [--backup <file>]` | Creates an Ed25519 federation key and writes its 32-byte seed with mode 0600. Refuses to overwrite an existing file. Prints the public key (base64url) and its SHA-256 fingerprint. `--backup` also writes a copy sealed under a passphrase read from the terminal (scrypt N=2^20, r=8, p=1; XChaCha20-Poly1305); the key file is removed if the backup cannot be written. |
-| `anet-hub roster next --from <roster> [--out <file>] [--expires 30d] [--next-key <b64url>] [--add <json>] [--remove <aid>]` | Writes the next roster: `seq` plus one, `issued` now, `expires` at most 30 days later. Prints the date on which a named `next_key` becomes void. |
+| `anet-hub roster restore-backup --from <file.enc> --out <file>` | Restores the federation key from the copy `keygen --backup` wrote. The passphrase is read from the terminal only. The key file is written with mode 0600 and never over an existing file, after the recovered key has been checked against the public key the backup names. Only the parameters `keygen` writes are accepted. Prints the public key and its fingerprint, never the key. |
+| `anet-hub roster next --from <roster> [--out <file>] [--expires 30d] [--next-key <b64url> \| --keep-next-key] [--add <json>] [--remove <aid>]` | Writes the next roster: `seq` plus one, `issued` now, `expires` at most 30 days later. When `--from` names a `next_key`, one of `--keep-next-key` (name it again) and `--next-key ""` (name none) is required. Prints the date on which a named `next_key` becomes void. |
 | `anet-hub roster sign --key <file> <roster>` | Writes `<roster>.sig`. Refuses a key file readable by group or others. |
 | `anet-hub roster verify --pub <b64url> <roster> <sig>` | Verifies a signature. |
-| `anet-hub roster publish <roster> <sig>` | On a hub host: checks the roster against the hub's key state and hands it to the running hub, which takes it within a minute. Only the hub process writes the key state. |
+| `anet-hub roster publish <dir>` | On a hub host: checks `roster.json` and `roster.json.sig` in `<dir>` against the hub's key state and hands them to the running hub, which takes them within a minute. Only the hub process writes the key state. Run as the owner of `hub.db`, or as root, which hands the files over to that user; another user is refused. |
 
 ## Hub records
 
@@ -90,8 +98,10 @@ Each hub in roster mode keeps one WebSocket to each peer. The upgrade is signed 
 (relayauth `fed_events`, `GET`, `/fed/v4/events`, empty body). A row that arrived by `/fed/v3/forward` is
 stored with the forwarding hub's AID (`relay_message.src_hub`, schema 4; it names a hub, never a sender).
 When such a row leaves the mailbox by acknowledgement, expiry or the deletion of a standby mailbox, the
-hub sends `{"t":"gone","rids":[...]}` (1 to 256 rids) to the forwarding hub, which tells its watch
-channels to ask `/fed/v3/relay-status`. A gone event carries no handle and no delivery confirmation.
+hub sends `{"t":"gone","rids":[...]}` (1 to 256 rids) to the forwarding hub, which tells the watches of
+rows it forwarded to that peer to ask `/fed/v3/relay-status`; a gone event from another peer for the same
+rid asks nothing. A gone event carries no handle and no delivery confirmation. When a hub leaves the
+roster, its event connection is ended as soon as the new roster is held.
 
 Both sides ping every 25 seconds and close with 4408 after 60 seconds of silence; a frame that the
 registry does not define for its direction is answered `err` `bad_frame` and closed with 4400. A gone
@@ -112,15 +122,20 @@ applies the checks of 3.3.6 in order, each refusal costing no more than the chec
 | 1 | Wire 4; per client address (IPv4 address or IPv6 /64) 30 per minute with a burst of 60, and per IPv6 /48 120 per minute; body at most 1 MiB | 426 `wire_too_old`, 429 `rate_limited`, 413 `too_large` |
 | 2 | Strict body; `X-ANet-AID` equals `aid` | 400 `bad_request`, 401 `unauthorized` |
 | 3 | The key history decodes within the caps and replays to `aid`; the identity is not deactivated; the signature verifies under its tip; when a row exists, the key history equals or extends the stored one | 400 `kel_invalid`, `aid_deactivated`, 401 `unauthorized`, 409 `kel_rollback` |
-| 4 | The witness is a roster hub with the role `mailbox`, and not this hub (nor is the identity registered here) | 403 `standby_witness_not_member`, 409 `standby_is_witness` |
+| 4 | The witness is a roster hub with the role `mailbox`, and not this hub (nor is the identity registered here); this hub is itself a roster hub with the role `mailbox` | 403 `standby_witness_not_member`, 409 `standby_is_witness`, 507 `standby_full` |
 | 4a | `notice` is a witness notice about the tip of the submitted key history, verified under the key history this hub pins for the witness, at most 6 hours old; a self-designated witness and a key-history prefix that ends before a rotation fail here | 403 `standby_notice_invalid` |
-| 5 | At most 10 registrations per second per witness hub; at most 200,000 rows per hub | 429 `rate_limited`, 507 `standby_full` |
+| 5 | Per identity 1 registration per minute with a burst of 5; per witness hub 10 registrations per second that create a row or move one to that witness (a repeated registration does not count); at most 200,000 rows per hub, and per witness hub its share (below) | 429 `rate_limited`, 507 `standby_full` |
 | 6 | The key set as for `POST /agents/{aid}/keys` | 409 `keys_rollback`, 400 `bad_request` |
 | 7 | The row and the key set in one transaction | |
 
 The row (`mailbox_standby`) stores the hour of the notice (`notice_hour`), the UTC day of creation and the
 UTC day the row ends (`exp_day`, the notice's day plus 30). A repeated registration, which a node sends
 once per UTC day, refreshes these values and writes only what changed. Nothing else extends the row.
+
+The identities of one witness hub may hold at most max(10,000, 200,000 / *n*) rows, where *n* is the number
+of other roster hubs with the role `mailbox`, and their key histories at most 8 KiB per row of that share
+on average; the hub as a whole holds at most 200,000 rows and 200,000 times 8 KiB of key histories. The
+specification gives no values for these bounds; they are proposed here.
 
 ### Effects
 
@@ -131,15 +146,23 @@ once per UTC day, refreshes these values and writes only what changed. Nothing e
 - The mailbox holds at most 500 rows and 128 MiB (`mailbox_full`). Forwards and local sends to a standby
   identity are checked against its stored mailbox key exactly as for a registered agent.
 - A key-history push (`POST /agents/kel:push`) for a standby identity extends the row's key history and
-  drops a key set not signed under the new tip; a deactivation deletes the row with its mailbox.
+  drops a key set not signed under the new tip; a deactivation deletes the row with its mailbox. The
+  push is answered 404 `unknown_aid` in every case, as for an identity this hub does not know, and it
+  never changes the row's witness: only a registration with a notice of the new witness does.
+- Until a signature by a key of the identity has verified, every request about an identity that is not
+  registered here receives the same answer whether or not a standby row exists (401 `unauthorized`,
+  "The signer ... is not registered here"; for a push subscription `unknown_aid`). Reasons that depend
+  on the row, such as `standby_notice_stale`, are given only after that.
 - Every replacement of the row's key history and every deletion of the row is reported to the push
   channel: a subscription verified against the old row ends with `sub_err` `unauthorized`, or
   `unknown_aid` when the row is gone.
-- The janitor deletes a row and its mailbox at the end of `exp_day`, hourly.
+- The janitor deletes a row and its mailbox at the end of `exp_day`, and every row whose witness is no
+  longer a roster hub with the role `mailbox`: hourly and when a new roster is held, in batches.
 - The identity is absent from `/agents`, `/directory:bucket`, `/a2a/v1/agents`, cards, reviews and stats.
 
 `POST /v4/mailbox/standby:leave` (relayauth `standby_leave`, body `{}`) deletes the row at once with its
-queued rows and answers `{"status":"left","pending":<rows deleted>}`.
+queued rows and answers `{"status":"left","pending":<rows deleted>}`. It shares the client-address buckets
+of the registration.
 
 ### Standby buckets: `POST /fed/v4/standby:bucket`
 
@@ -149,13 +172,16 @@ into a public directory answer. When a sender's `X-ANet-Home` names a roster hub
 entry for the recipient, the origin hub asks that hub's standby bucket, verifies the entry as it verifies
 a directory entry (key history replays to the recipient and is active, its witness is another roster
 mailbox hub, the key set verifies under the key history and carries a usable mailbox key), and forwards
-the envelope to the named hub (SR-10).
+the envelope to the named hub (SR-10). The mailbox key so found is kept for that hub only: it serves later
+sends that name the same hub, never sends without a hint or with another, and never replaces a key the
+directory gave. An entry with a shorter key history or a lower mailbox key epoch than one already held for
+the identity is not kept, and a credential signed under another epoch has the resolution made again.
 
 ## Data held
 
 | Data | Where | Retention |
 |---|---|---|
-| Federation key state, held roster, introducing rosters | `roster-state.json`, `roster.json`, `roster.json.sig` | Until replaced by a newer roster or a binary with a higher key epoch |
-| Token keys seen in peer records | `record-tokens.json` | Pruned when a hub leaves the roster |
-| Standby rows | `mailbox_standby`: AID, witness AID, key history, notice hour, creation day, end day | Until `standby:leave`, a deactivation, or the end of `exp_day` |
+| Federation key state, held roster, introducing rosters | `roster-state.json` (and the copy `roster.json`, `roster.json.sig`) | Until replaced by a newer roster or a binary with a higher key epoch |
+| Token keys seen in peer records | `record-tokens.json` | Pruned when a hub leaves the roster, and to the current and the previous week |
+| Standby rows | `mailbox_standby`: AID, witness AID, key history, notice hour, creation day, end day | Until `standby:leave`, a deactivation, the end of `exp_day`, or the witness leaving the roster |
 | Forwarding hub of a queued row | `relay_message.src_hub` | With the row |
