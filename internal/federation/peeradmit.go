@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -649,18 +648,6 @@ func (w *admitWorker) failed() {
 		w.backoff = min(2*w.backoff, w.p.retryMax)
 	}
 	w.nextTry = time.Now().Add(jitter(w.backoff))
-}
-
-// jitter spreads d by up to ±10 %.
-func jitter(d time.Duration) time.Duration {
-	if d <= 0 {
-		return d
-	}
-	n, err := rand.Int(rand.Reader, big.NewInt(int64(d/5)+1))
-	if err != nil {
-		return d
-	}
-	return d - d/10 + time.Duration(n.Int64())
 }
 
 // admitItem is one row of a request.
