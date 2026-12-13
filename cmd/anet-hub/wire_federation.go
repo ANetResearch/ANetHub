@@ -19,6 +19,12 @@ import (
 	"github.com/ANetResearch/ANetHub/internal/fedkeys"
 )
 
+// federationWiredForTest, when a test sets it, is called with each hub's
+// federation module as soon as it is made, before it sends any request: a
+// roster test maps the roster's hosts to its local servers
+// (SetPeerTransportForTest) and drives the gossip. Nil in the binary.
+var federationWiredForTest func(data string, fed *federation.Service)
+
 func init() {
 	registerMount(mount{name: "federation", wire: func(d *hubDeps) (func() error, error) {
 		cfg, err := federation.LoadConfig(d.data)
@@ -28,6 +34,9 @@ func init() {
 		fed, err := federation.New(d.data, cfg, d.hubID)
 		if err != nil {
 			return nil, err
+		}
+		if federationWiredForTest != nil {
+			federationWiredForTest(d.data, fed)
 		}
 		// Federation v3 (core G21): every route a peer calls is under
 		// /fed/v3 and signed by that peer. The kernel answers the parts
@@ -46,7 +55,7 @@ func init() {
 		// compiled into this binary (internal/fedkeys). Every hub that
 		// holds a roster serves /v4/hubs and its own record; with
 		// "peers": "roster" the peers follow it.
-		if err := fed.EnableRoster(d.data, fedkeys.Keys(), fedkeys.Epoch); err != nil {
+		if err := fed.EnableRoster(d.data, rosterCompiledKeys(), fedkeys.Epoch); err != nil {
 			fed.Close()
 			return nil, err
 		}

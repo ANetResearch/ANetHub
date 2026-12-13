@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
 	"github.com/ANetResearch/ANetCore/relayauth"
 
 	"github.com/ANetResearch/ANetHub/internal/wire3"
@@ -181,9 +182,9 @@ func (s *Service) admitGate(w http.ResponseWriter, peerAID string) bool {
 	return true
 }
 
-// SetRelayPeers installs the hubs this hub propagates its admissions to and
-// accepts propagated rows from: the roster hubs with the role relay (package
-// H2). Without it they are the peers of federation.json.
+// SetRelayPeers installs the hubs this hub propagates its admissions to:
+// the roster hubs with the role relay (RosterRelayPeers, wired by
+// cmd/anet-hub). Without it they are the peer table in force (peerList).
 func (s *Service) SetRelayPeers(f func() []Peer) {
 	s.h3.relayPeersMu.Lock()
 	s.h3.relayPeersFn = f
@@ -200,13 +201,68 @@ func (s *Service) relayPeers() []Peer {
 	if f != nil {
 		peers = f()
 	} else {
-		peers = append(peers, s.cfg.Peers...)
+		peers = append(peers, s.peerList()...)
 	}
 	out := peers[:0:0]
 	for _, p := range peers {
 		if p.AID != s.id.AID && p.AID != "" && p.Endpoint != "" {
 			out = append(out, p)
 		}
+	}
+	return out
+}
+
+// RosterRelayPeers is the peers that run a relay: in roster mode, the hubs
+// of the peer table whose entry in the usable roster has the role relay
+// and a relay URL (4.3.3, review M-4); with a static peer table
+// (federation.json), the whole table, since it states no roles. A hub that
+// holds no usable roster in roster mode propagates to no one.
+func (s *Service) RosterRelayPeers() []Peer {
+	peers := s.peerList()
+	if !s.cfg.RosterPeers {
+		return peers
+	}
+	r, ok := s.UsableRoster()
+	if !ok {
+		return nil
+	}
+	var out []Peer
+	for _, p := range peers {
+		if h := r.Hub(p.AID); h != nil && h.Relay != "" && h.Has(fedroster.RoleRelay) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// RelayHub is one relay of the usable roster, for GET /v4/relays.
+type RelayHub struct {
+	AID, URL, Region string
+	QADPort          uint16
+	// State is up when the hub's newest record held here says so, down
+	// otherwise (no record, or a record that says down). This hub's own
+	// entry is the caller's to state: no hub fetches its own record.
+	State string
+}
+
+// RosterRelays lists every hub of the usable roster with the role relay and
+// a relay URL, in roster order (3.4.4, GET /v4/relays); none without a
+// usable roster.
+func (s *Service) RosterRelays() []RelayHub {
+	r, ok := s.UsableRoster()
+	if !ok {
+		return nil
+	}
+	var out []RelayHub
+	for _, h := range r.Hubs {
+		if h.Relay == "" || !h.Has(fedroster.RoleRelay) {
+			continue
+		}
+		e := RelayHub{AID: h.AID, URL: h.Relay, Region: h.Region, QADPort: h.QADPort, State: fedroster.StateDown}
+		if rec, ok := s.PeerRecord(h.AID); ok && rec.Relay != nil && rec.Relay.State == fedroster.StateUp {
+			e.State = fedroster.StateUp
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -351,6 +407,11 @@ func (s *Service) StartAdmissionPropagation(ctx context.Context) {
 	}
 	s.h3.propagator = p
 	s.h3.admission.OnLocalAdmission(p.change)
+	if s.roster != nil {
+		// A new roster changes the relay peers at once, not at the next
+		// look (peerSetEvery).
+		s.roster.book.OnRoster(func(*fedroster.Roster) { go p.syncPeers() })
+	}
 	go p.run()
 }
 

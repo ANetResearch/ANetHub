@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
+
 	"github.com/ANetResearch/ANetHub/internal/aghub"
 	"github.com/ANetResearch/ANetHub/internal/edge"
 )
@@ -133,6 +135,14 @@ func startEdge(ctx context.Context, f *hubFlags, srv *aghub.Server) (*edge.Edge,
 		return nil, err
 	}
 	srv.SetRelayDisconnect(e.Disconnect)
+	// The hub record states the relay up while the listener serves
+	// (package H2's record; review M-4).
+	srv.SetRelayState(func() string {
+		if e.State() == "up" {
+			return fedroster.StateUp
+		}
+		return fedroster.StateDown
+	})
 	if err := e.Start(); err != nil {
 		return nil, err
 	}

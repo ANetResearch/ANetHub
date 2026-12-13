@@ -284,7 +284,7 @@ func (e *Edge) Serve(ln net.Listener) error {
 		e.qad = q
 	}
 	e.ln = ln
-	e.srv = &http.Server{
+	srv := &http.Server{
 		Handler:           e.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       e.cfg.IdleTimeout,
@@ -297,14 +297,29 @@ func (e *Edge) Serve(ln net.Listener) error {
 		// client address in the hub's log.
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
+	e.mu.Lock()
+	e.srv = srv
+	e.mu.Unlock()
 	tl := tls.NewListener(&limitedListener{Listener: ln, l: e.conns}, e.tlsConfig())
 	go func() {
 		defer close(e.done)
-		if err := e.srv.Serve(tl); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(tl); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("edge: serving the edge listener stopped: %v", err)
 		}
 	}()
 	return nil
+}
+
+// State is the relay's state as the hub record states it (package H2's
+// SetRelayState): "up" while the listener serves, "down" before Serve and
+// after Shutdown.
+func (e *Edge) State() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.srv != nil && !e.stopped {
+		return "up"
+	}
+	return "down"
 }
 
 // Addr is the TLS listener's address; QADAddr the QAD socket's, or nil.
@@ -398,12 +413,13 @@ func (e *Edge) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	e.stopped = true
+	srv := e.srv
 	e.mu.Unlock()
 	var err error
-	if e.srv != nil {
-		err = e.srv.Shutdown(ctx)
+	if srv != nil {
+		err = srv.Shutdown(ctx)
 		if err != nil {
-			_ = e.srv.Close()
+			_ = srv.Close()
 		}
 		select {
 		case <-e.done:

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
 	"github.com/ANetResearch/ANetCore/peertoken"
 	"github.com/ANetResearch/ANetCore/relayauth"
 
@@ -178,6 +179,32 @@ func (s *Server) TokenKeys(now time.Time) ([]TokenKey, error) {
 		}
 	}
 	return out, nil
+}
+
+// RecordTokenKeys is TokenKeys in the form of the hub record's tokens
+// member, for SetRecordTokens (package H2's record; review M-4). A failure to
+// read or publish a key is logged, and the record then lists no key (a hub
+// with none publishes no record).
+func (s *Server) RecordTokenKeys(now time.Time) []fedroster.TokenKey {
+	keys, err := s.TokenKeys(now)
+	if err != nil {
+		log.Printf("hub: the token keys of the hub record: %v", err)
+		return nil
+	}
+	out := make([]fedroster.TokenKey, len(keys))
+	for i, k := range keys {
+		out[i] = fedroster.TokenKey{KID: k.KID, Pub: append([]byte(nil), k.Pub...)}
+	}
+	return out
+}
+
+// LocalRelayState is the state of this hub's relay as its record states it
+// (SetRelayState): fedroster.StateUp or StateDown.
+func (s *Server) LocalRelayState() string {
+	if f := s.h2.records.relayState; f != nil && f() == fedroster.StateUp {
+		return fedroster.StateUp
+	}
+	return fedroster.StateDown
 }
 
 // tokenPub reads the stored public key of week kid, or nil.
