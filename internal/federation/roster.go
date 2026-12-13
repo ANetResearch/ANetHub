@@ -7,12 +7,14 @@ package federation
 //
 // What is persisted, in the hub's data directory:
 //
-//   - roster.json and roster.json.sig: the held roster, exactly the bytes
-//     the owner signed, and its signature as base64url text (the same two
-//     files anet-hub roster sign writes on the owner's Mac and roster
-//     publish installs);
-//   - roster-state.json: the key state (current key, held seq, key epoch)
-//     and the introducing rosters of the completed key transitions.
+//   - roster-state.json: the key state (current key, held seq, key epoch),
+//     the held roster (exactly the bytes the owner signed) with its
+//     signature, and the introducing rosters of the completed key
+//     transitions, in one file written at once, so that a crash never
+//     leaves a state without its roster (review L-2);
+//   - roster.json and roster.json.sig: a copy of the held roster for the
+//     operator, in the form anet-hub roster sign writes; the hub never
+//     reads it.
 //
 // Every write goes to a temporary file that is renamed over the old one,
 // with mode 0600. The federation private key is never here: a hub only
@@ -24,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,6 +56,8 @@ type rosterState struct {
 	Current string `json:"current"` // base64url federation public key; "" for none
 	Seq     uint64 `json:"seq"`
 	Epoch   uint64 `json:"epoch"`
+	// Held is the held roster with its signature; nil for none.
+	Held *signedJSON `json:"held,omitempty"`
 	// Chain is the introducing roster of each completed key transition,
 	// oldest first: for each transition the introducing roster with the
 	// highest seq this hub held (rev 4, rule 6).
@@ -78,6 +83,10 @@ type RosterBook struct {
 	mu    sync.RWMutex
 	state fedroster.KeyState
 	chain []fedroster.Signed // introducing rosters of completed transitions, by seq
+	// floor is the seq the state file names: while no roster is held (one
+	// that no longer verified at start), no roster of a lower seq is
+	// accepted.
+	floor uint64
 	// missed is set when the last roster or chain refused for a key this
 	// hub cannot follow came in; cleared when a roster is accepted.
 	missed bool
@@ -100,72 +109,101 @@ func OpenRosterBook(dir string, compiled []ed25519.PublicKey, epoch uint64, now 
 		return nil, fmt.Errorf("federation: %d compiled federation keys, at most %d", len(compiled), fedroster.MaxCompiledKeys)
 	}
 	b := &RosterBook{dir: dir, compiled: compiled, now: now}
-	persisted, chain, err := loadRosterState(dir)
+	loaded, err := loadRosterState(dir)
 	if err != nil {
 		return nil, err
 	}
-	b.state = fedroster.StartKeyState(persisted, epoch)
-	if b.state.Held == nil && persisted.Held != nil {
+	b.state = fedroster.StartKeyState(loaded.ks, epoch)
+	b.chain, b.floor = loaded.chain, loaded.seq
+	if b.state.Epoch != loaded.ks.Epoch {
 		// The binary's epoch is higher: the key state and the held roster
-		// go, and the chain with them.
-		chain = nil
+		// go, and the chain and the seq with them (rule 7).
+		b.chain, b.floor = nil, 0
 		if err := b.persistLocked(); err != nil {
 			return nil, err
 		}
 	}
-	b.chain = chain
 	return b, nil
 }
 
-// loadRosterState reads roster-state.json and the held roster files. A
-// missing state file is a hub without state.
-func loadRosterState(dir string) (fedroster.KeyState, []fedroster.Signed, error) {
-	var ks fedroster.KeyState
+// belowFloor reports whether signed is older than the seq the state file
+// names, for a key state that holds no roster: such a hub lost its roster
+// (it no longer verified), not its rollback protection (review L-2).
+func belowFloor(ks fedroster.KeyState, floor uint64, signed fedroster.Signed) error {
+	if ks.Held != nil || floor == 0 {
+		return nil
+	}
+	if r, err := fedroster.ParseRoster(signed.Bytes); err == nil && r.Seq < floor {
+		return fmt.Errorf("%w: seq %d is below the seq %d of the key state", fedroster.ErrRosterRollback, r.Seq, floor)
+	}
+	return nil
+}
+
+// loadedState is what loadRosterState read.
+type loadedState struct {
+	ks    fedroster.KeyState
+	chain []fedroster.Signed
+	seq   uint64 // the held seq the file names
+}
+
+// loadRosterState reads roster-state.json. A missing state file is a hub
+// without state. A held roster that does not verify under the state's key,
+// or whose seq is not the state's, is not held (the state's key and seq
+// stay); a state file of hub 0.4.0 before review L-2 names its roster in
+// roster.json and roster.json.sig, which are read then.
+func loadRosterState(dir string) (loadedState, error) {
+	var out loadedState
 	raw, err := os.ReadFile(filepath.Join(dir, RosterStateFile))
 	if errors.Is(err, os.ErrNotExist) {
-		return ks, nil, nil
+		return out, nil
 	}
 	if err != nil {
-		return ks, nil, fmt.Errorf("federation: %s: %w", RosterStateFile, err)
+		return out, fmt.Errorf("federation: %s: %w", RosterStateFile, err)
 	}
 	var st rosterState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return ks, nil, fmt.Errorf("federation: %s: %w", RosterStateFile, err)
+		return out, fmt.Errorf("federation: %s: %w", RosterStateFile, err)
 	}
-	ks.Epoch = st.Epoch
+	out.ks.Epoch, out.seq = st.Epoch, st.Seq
 	if st.Current != "" {
 		k, err := b64.DecodeString(st.Current)
 		if err != nil || len(k) != ed25519.PublicKeySize {
-			return ks, nil, fmt.Errorf("federation: %s: current is not a federation public key", RosterStateFile)
+			return out, fmt.Errorf("federation: %s: current is not a federation public key", RosterStateFile)
 		}
-		ks.Current = ed25519.PublicKey(k)
+		out.ks.Current = ed25519.PublicKey(k)
 	}
-	var chain []fedroster.Signed
 	for i, c := range st.Chain {
 		d, err := decodeSigned(c)
 		if err != nil {
-			return ks, nil, fmt.Errorf("federation: %s: chain element %d: %w", RosterStateFile, i, err)
+			return out, fmt.Errorf("federation: %s: chain element %d: %w", RosterStateFile, i, err)
 		}
-		chain = append(chain, d)
+		out.chain = append(out.chain, d)
 	}
-	if ks.Current == nil {
-		return ks, chain, nil
+	if out.ks.Current == nil {
+		return out, nil
 	}
-	held, err := ReadRosterFiles(dir)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return ks, chain, nil
-	case err != nil:
-		return ks, nil, err
+	var held fedroster.Signed
+	if st.Held != nil {
+		if held, err = decodeSigned(*st.Held); err != nil {
+			return out, fmt.Errorf("federation: %s: held: %w", RosterStateFile, err)
+		}
+	} else {
+		held, err = ReadRosterFiles(dir)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return out, nil
+		case err != nil:
+			return out, err
+		}
 	}
 	r, err := fedroster.ParseRoster(held.Bytes)
-	if err != nil || r.Seq != st.Seq || !fedroster.VerifyRosterSig(ks.Current, held.Bytes, held.Sig) {
-		// Not the roster the state names: the state's key stays, the
-		// roster is fetched again.
-		return ks, chain, nil
+	if err != nil || r.Seq != st.Seq || !fedroster.VerifyRosterSig(out.ks.Current, held.Bytes, held.Sig) {
+		// Not the roster the state names: the state's key and seq stay,
+		// the roster is fetched again.
+		return out, nil
 	}
-	ks.Held, ks.HeldSig = r, held.Sig
-	return ks, chain, nil
+	out.ks.Held, out.ks.HeldSig = r, held.Sig
+	return out, nil
 }
 
 // ReadRosterFiles reads roster.json and roster.json.sig from dir: the bytes
@@ -226,18 +264,14 @@ func encodeSigned(d fedroster.Signed) signedJSON {
 // persistLocked writes the roster files and the state. The caller holds mu
 // for writing (or is the constructor).
 func (b *RosterBook) persistLocked() error {
-	st := rosterState{Epoch: b.state.Epoch}
+	st := rosterState{Epoch: b.state.Epoch, Seq: b.floor}
 	if b.state.Current != nil {
 		st.Current = b64.EncodeToString(b.state.Current)
 	}
 	if b.state.Held != nil {
 		st.Seq = b.state.Held.Seq
-		if err := hubid.WriteFileAtomic(filepath.Join(b.dir, RosterFile), b.state.Held.Raw, 0o600); err != nil {
-			return fmt.Errorf("federation: write %s: %w", RosterFile, err)
-		}
-		if err := hubid.WriteFileAtomic(filepath.Join(b.dir, RosterSigFile), EncodeSigText(b.state.HeldSig), 0o600); err != nil {
-			return fmt.Errorf("federation: write %s: %w", RosterSigFile, err)
-		}
+		h := encodeSigned(fedroster.Signed{Bytes: b.state.Held.Raw, Sig: b.state.HeldSig})
+		st.Held = &h
 	}
 	for _, c := range b.chain {
 		st.Chain = append(st.Chain, encodeSigned(c))
@@ -248,6 +282,14 @@ func (b *RosterBook) persistLocked() error {
 	}
 	if err := hubid.WriteFileAtomic(filepath.Join(b.dir, RosterStateFile), append(raw, '\n'), 0o600); err != nil {
 		return fmt.Errorf("federation: write %s: %w", RosterStateFile, err)
+	}
+	if b.state.Held != nil {
+		// The operator's copy; the state file above is what counts.
+		err1 := hubid.WriteFileAtomic(filepath.Join(b.dir, RosterSigFile), EncodeSigText(b.state.HeldSig), 0o600)
+		err2 := hubid.WriteFileAtomic(filepath.Join(b.dir, RosterFile), b.state.Held.Raw, 0o600)
+		if err := errors.Join(err1, err2); err != nil {
+			log.Printf("hub: federation: writing the copy of the held roster: %v", err)
+		}
 	}
 	return nil
 }
@@ -265,6 +307,10 @@ func (b *RosterBook) nowMS() uint64 { return uint64(b.now().UnixMilli()) }
 func (b *RosterBook) Accept(roster fedroster.Signed, chain []fedroster.Signed) (changed bool, err error) {
 	b.mu.Lock()
 	prev := b.state
+	if err := belowFloor(prev, b.floor, roster); err != nil {
+		b.mu.Unlock()
+		return false, err
+	}
 	next, err := prev.Accept(roster, chain, b.compiled, b.nowMS())
 	if err != nil {
 		if errors.Is(err, fedroster.ErrRosterKeyVoid) || errors.Is(err, fedroster.ErrRosterSignature) && !errors.Is(err, fedroster.ErrRosterRollback) {
@@ -452,11 +498,16 @@ const (
 // directory dir as the hub would (without a chain), in memory, and returns
 // the roster. Nothing is written.
 func CheckPublishable(dir string, compiled []ed25519.PublicKey, epoch uint64, signed fedroster.Signed) (*fedroster.Roster, error) {
-	persisted, _, err := loadRosterState(dir)
+	loaded, err := loadRosterState(dir)
 	if err != nil {
 		return nil, err
 	}
-	ks := fedroster.StartKeyState(persisted, epoch)
+	ks := fedroster.StartKeyState(loaded.ks, epoch)
+	if ks.Epoch == loaded.ks.Epoch {
+		if err := belowFloor(ks, loaded.seq, signed); err != nil {
+			return nil, err
+		}
+	}
 	next, err := ks.Accept(signed, nil, compiled, uint64(time.Now().UnixMilli()))
 	if err != nil {
 		return nil, err
@@ -496,11 +547,11 @@ func (b *RosterBook) ImportIncoming() (bool, error) {
 // aid, "" when there is no held roster or it does not list aid. It reads
 // the files only (anet-hub clear, a separate process from the hub).
 func RosterPeerEndpoint(dir, aid string) (string, error) {
-	ks, _, err := loadRosterState(dir)
-	if err != nil || ks.Held == nil {
+	loaded, err := loadRosterState(dir)
+	if err != nil || loaded.ks.Held == nil {
 		return "", err
 	}
-	if h := ks.Held.Hub(aid); h != nil {
+	if h := loaded.ks.Held.Hub(aid); h != nil {
 		return h.API, nil
 	}
 	return "", nil
