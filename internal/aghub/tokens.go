@@ -66,7 +66,7 @@ func LoadPeerTokenMaster(path string) ([]byte, error) {
 		if _, err := rand.Read(m); err != nil {
 			return nil, err
 		}
-		if err := writeSecretFile(path, m); err != nil {
+		if err := writeSecretFileKeepDir(path, m); err != nil {
 			return nil, fmt.Errorf("hub: write the peer token master secret: %w", err)
 		}
 		log.Printf("hub: made the peer token master secret")

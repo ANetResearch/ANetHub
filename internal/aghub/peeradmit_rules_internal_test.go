@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -639,6 +640,31 @@ func TestLoadPeerTokenMaster(t *testing.T) {
 	}
 	if _, err := LoadPeerTokenMaster(path); err == nil {
 		t.Fatal("a 5-byte secret was taken")
+	}
+	// Review L-7: a directory that exists keeps its mode (--peer-token-key
+	// beside /etc/anet-hub/tls); a missing one is made 0700.
+	shared := filepath.Join(t.TempDir(), "etc-anet-hub")
+	if err := os.Mkdir(shared, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPeerTokenMaster(filepath.Join(shared, PeerTokenKeyFile)); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(shared); fi.Mode().Perm() != 0o750 {
+		t.Fatalf("the existing directory became %v", fi.Mode().Perm())
+	}
+	if fi, _ := os.Stat(filepath.Join(shared, PeerTokenKeyFile)); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the secret is %v", fi.Mode().Perm())
+	}
+	fresh := filepath.Join(t.TempDir(), "new", "dir")
+	if _, err := LoadPeerTokenMaster(filepath.Join(fresh, PeerTokenKeyFile)); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(fresh); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("a new directory is %v", fi.Mode().Perm())
 	}
 }
 

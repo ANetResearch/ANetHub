@@ -314,6 +314,8 @@ func TestFedPeerAdmitRefusals(t *testing.T) {
 		"a set without last":    {a, `{"items":[{"endpoint":"` + ep + `","exp":1}],"full":{"id":"AAAAAAAAAAAAAAAAAAAAAA"}}`, 400, "bad_request"},
 		"a ban item on /admit":  {a, `{"items":[{"endpoint":"` + ep + `","until":1}]}`, 400, "bad_request"},
 		"a complete set's part": {a, `{"items":[{"endpoint":"` + ep + `","exp":1}],"full":{"id":"AAAAAAAAAAAAAAAAAAAAAA","last":false}}`, 200, ""},
+		// Review L-2: one item per endpoint and request.
+		"an endpoint twice": {a, `{"items":[{"endpoint":"` + ep + `","exp":0},{"endpoint":"` + ep + `","exp":1}]}`, 400, "bad_request"},
 	} {
 		if code, reason := send(c.from, c.body); code != c.code || reason != c.reason {
 			t.Errorf("%s: %d %s, want %d %s", name, code, reason, c.code, c.reason)
@@ -536,5 +538,34 @@ func TestPeerWireOfWire4Requests(t *testing.T) {
 	answer.Store("3")
 	if err := ask("4"); !errors.Is(err, ErrPeerWire) {
 		t.Fatalf("a wire-3 answer to a wire-4 request: %v", err)
+	}
+}
+
+// Review L-2: a peer's /fed/v4/peer-admit requests are bounded by a bucket
+// of 200 requests refilled at 20 per second, which a complete set of
+// 100,000 rows (100 requests) fits; past it the peer is refused
+// rate_limited with a Retry-After, and another peer is not affected.
+func TestFedPeerAdmitRate(t *testing.T) {
+	a, c, b := newTestHub(t), newTestHub(t), newTestHub(t)
+	adm := newFakeAdmission()
+	b.startH3(Config{Delivery: "allowlist", Peers: []Peer{a.peer(), c.peer()}}, adm)
+	body := []byte(`{"items":[{"endpoint":"` + wire3.EncodeB64URL(unhexT(t, goldenEP)) + `","exp":1}]}`)
+	accepted := 0
+	for i := 0; i < 400; i++ {
+		code, out, h := do(t, b.fedV4(a, relayauth.ActionFedPeerAdmit, "/fed/v4/peer-admit", body))
+		if code == 200 {
+			accepted++
+			continue
+		}
+		if code != 429 || reasonOf(out) != "rate_limited" || h.Get("Retry-After") == "" {
+			t.Fatalf("request %d: %d %s", i, code, out)
+		}
+		break
+	}
+	if accepted < 200 || accepted >= 400 {
+		t.Fatalf("accepted %d requests before the refusal, want at least the burst of 200 and a refusal", accepted)
+	}
+	if code, out, _ := do(t, b.fedV4(c, relayauth.ActionFedPeerAdmit, "/fed/v4/peer-admit", body)); code != 200 {
+		t.Fatalf("another peer: %d %s", code, out)
 	}
 }

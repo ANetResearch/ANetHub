@@ -125,6 +125,61 @@ type fedH3 struct {
 	propagator   *admitPropagator
 	// testAdmitTimings, set by a test, shortens the propagation's timings.
 	testAdmitTimings func(*admitPropagator)
+
+	// rateMu guards rate, the peers' buckets of /fed/v4/peer-admit
+	// requests (review L-2).
+	rateMu sync.Mutex
+	rate   map[string]*admitBucket
+}
+
+// The bucket of /fed/v4/peer-admit requests per peer (review L-2): the
+// sender batches changes every 500 ms, and a complete set of 100,000 rows is
+// 100 requests sent in a row.
+const (
+	fedAdmitRate  = 20.0 // requests per second
+	fedAdmitBurst = 200.0
+)
+
+// admitBucket is one peer's token bucket.
+type admitBucket struct {
+	tokens float64
+	at     time.Time
+}
+
+// fedAdmitBucket refills peerAID's bucket to now, takes a token when take,
+// and reports whether one was there, with the wait for the next otherwise.
+func (s *Service) fedAdmitBucket(peerAID string, take bool) (bool, time.Duration) {
+	now := time.Now()
+	s.h3.rateMu.Lock()
+	defer s.h3.rateMu.Unlock()
+	if s.h3.rate == nil {
+		s.h3.rate = map[string]*admitBucket{}
+	}
+	b := s.h3.rate[peerAID]
+	if b == nil {
+		b = &admitBucket{tokens: fedAdmitBurst, at: now}
+		s.h3.rate[peerAID] = b
+	}
+	b.tokens = min(fedAdmitBurst, b.tokens+now.Sub(b.at).Seconds()*fedAdmitRate)
+	b.at = now
+	if b.tokens < 1 {
+		return false, time.Duration((1 - b.tokens) / fedAdmitRate * float64(time.Second))
+	}
+	if take {
+		b.tokens--
+	}
+	return true, 0
+}
+
+// admitGate looks at the named peer's bucket before the signature is
+// checked, without taking a token (as sourceGate does): a caller naming a
+// peer it is not cannot drain that peer's bucket.
+func (s *Service) admitGate(w http.ResponseWriter, peerAID string) bool {
+	if ok, wait := s.fedAdmitBucket(peerAID, false); !ok {
+		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: max(wait, time.Second)})
+		return false
+	}
+	return true
 }
 
 // SetRelayPeers installs the hubs this hub propagates its admissions to and
@@ -167,8 +222,12 @@ func (s *Service) PeerAdmitHandler() http.Handler {
 }
 
 func (s *Service) hPeerAdmit(w http.ResponseWriter, r *http.Request) {
-	peer, body, ok := s.authPeer(w, r, relayauth.ActionFedPeerAdmit, s.h3.admission != nil, fedAdmitBodyLimit, nil)
+	peer, body, ok := s.authPeer(w, r, relayauth.ActionFedPeerAdmit, s.h3.admission != nil, fedAdmitBodyLimit, s.admitGate)
 	if !ok {
+		return
+	}
+	if ok, wait := s.fedAdmitBucket(peer.AID, true); !ok {
+		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: max(wait, time.Second)})
 		return
 	}
 	var req FedPeerAdmitRequest
@@ -182,6 +241,7 @@ func (s *Service) hPeerAdmit(w http.ResponseWriter, r *http.Request) {
 	}
 	endpoints := make([][]byte, len(req.Items))
 	exps := make([]uint64, len(req.Items))
+	seen := make(map[string]bool, len(req.Items))
 	for i, it := range req.Items {
 		member := "items[" + strconv.Itoa(i) + "]"
 		if it.Endpoint == nil || it.Exp == nil {
@@ -193,6 +253,13 @@ func (s *Service) hPeerAdmit(w http.ResponseWriter, r *http.Request) {
 			wire3.RefuseDecode(w, err)
 			return
 		}
+		if seen[string(ep)] {
+			// One row per endpoint and request (review L-2): a request
+			// naming an endpoint twice says two things about one row.
+			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonBadRequest, Error: member + " names an endpoint an earlier item names."})
+			return
+		}
+		seen[string(ep)] = true
 		endpoints[i], exps[i] = ep, *it.Exp
 	}
 	var fullID []byte

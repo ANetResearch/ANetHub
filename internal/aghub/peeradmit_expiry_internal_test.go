@@ -133,3 +133,107 @@ func TestPeerAdmissionAfterMasterReplacement(t *testing.T) {
 		t.Fatal("the sweep did not end the expired session")
 	}
 }
+
+// Review L-1: a ban written by another process (anet-hub peer ban) refuses a
+// redemption at once, before this process has read it, and leaves no local
+// row that could admit the endpoint after the ban ends or a restart; the
+// token is not spent.
+func TestPeerBanFromAnotherProcessRefusesRedemptionAtOnce(t *testing.T) {
+	a := newAdmitHub(t, weekStart(goldenKID).Add(time.Hour))
+	ep := newEndpoint(t)
+	tok := a.tokens(a.bareAgent(), 1)[0]
+	other, err := Open(a.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := other.BanEndpoint(pubOf(ep), a.clock().Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// No sync has run: memory does not know the ban.
+	refusedWith(t, "a redemption after another process's ban", a.admit(ep, tok), http.StatusForbidden, "endpoint_banned")
+	var rows, spent int
+	if err := a.store.db.QueryRow(`SELECT count(*) FROM peer_admit WHERE endpoint=?`, pubOf(ep)).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("rows of the banned endpoint: %d %v", rows, err)
+	}
+	if err := a.store.db.QueryRow(`SELECT count(*) FROM peer_token_spent`).Scan(&spent); err != nil || spent != 0 {
+		t.Fatalf("spent tokens: %d %v", spent, err)
+	}
+	// After the ban ends and a restart, nothing admits the endpoint.
+	a.advance(3 * time.Hour)
+	a.restart()
+	if a.srv.PeerAdmitted(pubOf(ep)) {
+		t.Fatal("the endpoint is admitted after the ban from a row written during it")
+	}
+}
+
+// Review L-3: withdrawals of endpoints without a row (self-made keys) cannot
+// fill the withdrawal proof cache: theirs are remembered only while it is
+// less than half full, and a withdrawal of an admitted endpoint is still
+// taken, and its replay refused.
+func TestPeerWithdrawalCacheResistsFlood(t *testing.T) {
+	a := newAdmitHub(t, weekStart(goldenKID).Add(time.Hour))
+	a.srv.admit.popCap = 8
+	admitted := newEndpoint(t)
+	admitAnswer(t, "admit", a.admit(admitted, a.tokens(a.bareAgent(), 1)[0]))
+	for i := 0; i < 40; i++ {
+		if rec := a.withdrawAt(newEndpoint(t), uint64(a.clock().UnixMilli())); rec.Code != http.StatusOK {
+			t.Fatalf("withdrawal %d of an unknown endpoint: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	a.srv.admit.popMu.Lock()
+	n := len(a.srv.admit.pops)
+	a.srv.admit.popMu.Unlock()
+	if n != 4 {
+		t.Fatalf("proofs remembered after the flood: %d, want half the cache (4)", n)
+	}
+	ts := uint64(a.clock().UnixMilli())
+	if rec := a.withdrawAt(admitted, ts); rec.Code != http.StatusOK {
+		t.Fatalf("the admitted endpoint's withdrawal after the flood: %d %s", rec.Code, rec.Body)
+	}
+	if a.srv.PeerAdmitted(pubOf(admitted)) || a.endedFor(pubOf(admitted)) != 1 {
+		t.Fatal("the withdrawal did not take effect")
+	}
+	refusedWith(t, "its replay", a.withdrawAt(admitted, ts), http.StatusUnauthorized, "ts_stale")
+}
+
+// Review L-2: ApplyPeerAdmit refuses an endpoint named twice in one request,
+// so that [E:0, E:exp] cannot count as a net decrease, and keeps the rows of
+// each origin counted through writes, withdrawals, complete sets, the sweep
+// and a restart, so that the bound needs no scan of the table.
+func TestApplyPeerAdmitCountsPerOrigin(t *testing.T) {
+	a := newAdmitHub(t, weekStart(goldenKID).Add(2*time.Hour))
+	a.srv.admit.maxPerSource = 3
+	e1, e2, e3, e4 := pubOf(newEndpoint(t)), pubOf(newEndpoint(t)), pubOf(newEndpoint(t)), pubOf(newEndpoint(t))
+	soon := uint64(a.clock().Add(30 * time.Minute).UnixMilli())
+	far := uint64(a.clock().Add(5 * time.Hour).UnixMilli())
+	count := func() int {
+		a.srv.admit.mu.Lock()
+		defer a.srv.admit.mu.Unlock()
+		return a.srv.admit.perOrigin[originHub("hubX")]
+	}
+	if _, _, err := a.srv.ApplyPeerAdmit("hubX", [][]byte{e1, e1}, []uint64{0, far}, nil, false); err == nil {
+		t.Fatal("an endpoint named twice was accepted")
+	}
+	if _, over, err := a.srv.ApplyPeerAdmit("hubX", [][]byte{e1, e2, e3}, []uint64{soon, far, far}, nil, false); err != nil || over || count() != 3 {
+		t.Fatalf("three rows: over %v, %v, count %d", over, err, count())
+	}
+	if _, over, _ := a.srv.ApplyPeerAdmit("hubX", [][]byte{e4}, []uint64{far}, nil, false); !over {
+		t.Fatal("a fourth row past the bound of 3 was accepted")
+	}
+	if _, over, err := a.srv.ApplyPeerAdmit("hubX", [][]byte{e3, e4}, []uint64{0, far}, nil, false); err != nil || over || count() != 3 {
+		t.Fatalf("a withdrawal and a new row: over %v, %v, count %d", over, err, count())
+	}
+	a.advance(time.Hour)
+	a.srv.sweepExpiredAdmissions(a.clock())
+	if count() != 2 {
+		t.Fatalf("after the sweep of e1: count %d, want 2", count())
+	}
+	if _, _, err := a.srv.ApplyPeerAdmit("hubX", [][]byte{e2}, []uint64{far}, bytes.Repeat([]byte{3}, 16), true); err != nil || count() != 1 {
+		t.Fatalf("a complete set of e2 only: %v, count %d", err, count())
+	}
+	a.restart()
+	if count() != 1 {
+		t.Fatalf("after a restart: count %d, want 1", count())
+	}
+}

@@ -87,7 +87,10 @@ type admitState struct {
 	mu     sync.Mutex
 	loaded bool
 	rows   map[endpointKey]map[string]int64 // endpoint -> origin -> exp (ms)
-	bans   map[endpointKey]int64            // endpoint -> until (ms)
+	// perOrigin counts the rows of each origin in rows, so that the bound
+	// per source hub needs no scan (review L-2).
+	perOrigin map[string]int
+	bans      map[endpointKey]int64 // endpoint -> until (ms)
 	// reported is the (endpoint, source hub) pairs a ban was reported to
 	// in this process, so that the sync does not report one twice.
 	reported map[string]bool
@@ -117,6 +120,8 @@ type admitState struct {
 	counters admitCounters
 	// maxPerSource is MaxRowsPerSourceHub (a test lowers it).
 	maxPerSource int
+	// popCap is maxPopCache (a test lowers it).
+	popCap int
 }
 
 // admitCounters are the counters of 4.3.1 and 9.5 that relay admission
@@ -132,10 +137,10 @@ type admitCounters struct {
 
 func newAdmitState(now time.Time) *admitState {
 	return &admitState{
-		rows: map[endpointKey]map[string]int64{}, bans: map[endpointKey]int64{},
+		rows: map[endpointKey]map[string]int64{}, perOrigin: map[string]int{}, bans: map[endpointKey]int64{},
 		reported: map[string]bool{}, pops: map[[ed25519.SignatureSize]byte]int64{},
 		started: now.UnixMilli(), byAddr: newRateLimiter(AdmitPerMinute/60.0, AdmitBurst),
-		maxPerSource: MaxRowsPerSourceHub,
+		maxPerSource: MaxRowsPerSourceHub, popCap: maxPopCache,
 	}
 }
 
@@ -195,6 +200,7 @@ func (s *Server) LoadPeerAdmissions() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.rows = map[endpointKey]map[string]int64{}
+	a.perOrigin = map[string]int{}
 	for rows.Next() {
 		var ep []byte
 		var origin string
@@ -225,15 +231,26 @@ func (a *admitState) setRowLocked(ep endpointKey, origin string, exp int64) {
 		m = map[string]int64{}
 		a.rows[ep] = m
 	}
+	if _, ok := m[origin]; !ok {
+		a.perOrigin[origin]++
+	}
 	m[origin] = exp
 }
 
 func (a *admitState) deleteRowLocked(ep endpointKey, origin string) {
-	if m := a.rows[ep]; m != nil {
-		delete(m, origin)
-		if len(m) == 0 {
-			delete(a.rows, ep)
-		}
+	m := a.rows[ep]
+	if m == nil {
+		return
+	}
+	if _, ok := m[origin]; !ok {
+		return
+	}
+	delete(m, origin)
+	if len(m) == 0 {
+		delete(a.rows, ep)
+	}
+	if a.perOrigin[origin]--; a.perOrigin[origin] <= 0 {
+		delete(a.perOrigin, origin)
 	}
 }
 
@@ -491,7 +508,13 @@ func (s *Server) hPeerAdmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exp := ceilHour(now.Add(AdmissionLife)).UnixMilli()
-	got, spentBy, err := s.store.redeem(kid, nonce, endpoint, exp)
+	got, spentBy, err := s.store.redeem(kid, nonce, endpoint, exp, now.UnixMilli())
+	if errors.Is(err, errRedeemBanned) {
+		// A ban another process wrote that this one has not read yet.
+		s.admit.refused(wire3.ReasonEndpointBanned)
+		wire3.Refuse(w, wire3.ReasonEndpointBanned)
+		return
+	}
 	if err != nil {
 		wire3.Internal(w, err)
 		return
@@ -549,16 +572,31 @@ func (s *Store) spentEndpoint(kid uint64, nonce []byte) ([]byte, error) {
 	return ep, nil
 }
 
+// errRedeemBanned is a redemption refused because the endpoint is banned
+// in the database (review L-1).
+var errRedeemBanned = errors.New("hub: the endpoint is banned")
+
 // redeem spends (kid, nonce) for endpoint and writes its local admission row
 // with exp (never lowering a later one), in one transaction. When the token
 // was spent meanwhile it writes nothing and returns the endpoint that spent
-// it; otherwise the row's exp.
-func (s *Store) redeem(kid uint64, nonce, endpoint []byte, exp int64) (int64, []byte, error) {
+// it; otherwise the row's exp. An endpoint banned in the database at nowMS
+// is refused (errRedeemBanned) with nothing written, also when the ban was
+// written by another process (anet-hub peer ban) that this one has not read
+// yet (review L-1).
+func (s *Store) redeem(kid uint64, nonce, endpoint []byte, exp, nowMS int64) (int64, []byte, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, nil, err
 	}
 	defer tx.Rollback()
+	var until int64
+	switch err := tx.QueryRow(`SELECT until FROM peer_ban WHERE endpoint=?`, endpoint).Scan(&until); {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return 0, nil, fmt.Errorf("hub: read peer_ban: %w", err)
+	case until > nowMS:
+		return 0, nil, errRedeemBanned
+	}
 	res, err := tx.Exec(`INSERT INTO peer_token_spent(kid, nonce, endpoint) VALUES(?,?,?) ON CONFLICT(kid, nonce) DO NOTHING`,
 		kid, nonce, endpoint)
 	if err != nil {
@@ -630,7 +668,11 @@ func (s *Server) hPeerWithdraw(w http.ResponseWriter, r *http.Request) {
 		wire3.Refuse(w, wire3.ReasonPopInvalid)
 		return
 	}
-	switch s.admit.usePop([ed25519.SignatureSize]byte(pop), now) {
+	ep := endpointKey(endpoint)
+	s.admit.mu.Lock()
+	hasRow := len(s.admit.rows[ep]) > 0
+	s.admit.mu.Unlock()
+	switch s.admit.usePop([ed25519.SignatureSize]byte(pop), now, hasRow) {
 	case popReplayed:
 		s.admit.refused(wire3.ReasonTSStale)
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonTSStale,
@@ -641,7 +683,6 @@ func (s *Server) hPeerWithdraw(w http.ResponseWriter, r *http.Request) {
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: AdmitTSWindow})
 		return
 	}
-	ep := endpointKey(endpoint)
 	if err := s.withdrawLocal(ep, now); err != nil {
 		wire3.Internal(w, err)
 		return
@@ -684,20 +725,29 @@ const (
 // usePop records a withdrawal proof as used for AdmitTSWindow and reports
 // whether it was fresh (N-4: the single-use cache that replaces
 // admitted_at).
-func (a *admitState) usePop(pop [ed25519.SignatureSize]byte, now time.Time) popVerdict {
+//
+// hasRow is whether the endpoint has an admission row. A withdrawal of an
+// endpoint without one changes nothing a replay could undo, so its proof is
+// remembered only while the cache is less than half full: withdrawals of
+// self-made keys cannot fill the cache and refuse the withdrawals of
+// admitted endpoints (review L-3), whose proofs are always remembered.
+func (a *admitState) usePop(pop [ed25519.SignatureSize]byte, now time.Time, hasRow bool) popVerdict {
 	a.popMu.Lock()
 	defer a.popMu.Unlock()
 	n := now.UnixMilli()
 	if exp, ok := a.pops[pop]; ok && exp > n {
 		return popReplayed
 	}
-	if len(a.pops) >= maxPopCache {
+	if !hasRow && len(a.pops) >= a.popCap/2 {
+		return popFresh // not remembered; the janitor sweeps the cache
+	}
+	if len(a.pops) >= a.popCap {
 		for k, exp := range a.pops {
 			if exp <= n {
 				delete(a.pops, k)
 			}
 		}
-		if len(a.pops) >= maxPopCache {
+		if len(a.pops) >= a.popCap {
 			return popCacheFull
 		}
 	}
@@ -789,6 +839,13 @@ func (s *Server) applyBan(ep endpointKey, until int64, now time.Time) {
 	a.bans[ep] = until
 	_, hadLocal := a.rows[ep][OriginLocal]
 	a.deleteRowLocked(ep, OriginLocal)
+	// The local row also goes from the database: the ban's own write
+	// deleted the one it found, and none can be written after it (redeem
+	// reads the ban), but a row that predates a ban read from the database
+	// at start must not outlive the ban (review L-1).
+	if _, err := s.store.db.Exec(`DELETE FROM peer_admit WHERE endpoint=? AND origin=?`, ep[:], OriginLocal); err != nil {
+		log.Printf("hub: relay admission: deleting a banned endpoint's row: %v", err)
+	}
 	var sources []string
 	for origin := range a.rows[ep] {
 		if aid, ok := strings.CutPrefix(origin, "hub:"); ok && !a.reported[string(ep[:])+aid] {
@@ -904,10 +961,15 @@ func (s *Server) ApplyPeerAdmit(source string, endpoints [][]byte, exps []uint64
 	nowMS := now.UnixMilli()
 	capExp := ceilHour(now.Add(AdmissionLife)).UnixMilli()
 	items := make([]fedItem, len(endpoints))
+	seen := make(map[endpointKey]bool, len(endpoints))
 	for i, e := range endpoints {
 		if err := peertoken.CheckEndpoint(e); err != nil {
 			return 0, false, fmt.Errorf("hub: items[%d]: %w", i, err)
 		}
+		if seen[endpointKey(e)] {
+			return 0, false, fmt.Errorf("hub: items[%d]: an endpoint named twice", i)
+		}
+		seen[endpointKey(e)] = true
 		// An exp at or before now is a withdrawal, whatever its hour.
 		exp := int64(0)
 		if exps[i] > uint64(nowMS) {
@@ -923,21 +985,17 @@ func (s *Server) ApplyPeerAdmit(source string, endpoints [][]byte, exps []uint64
 	a := s.admit
 	a.fedMu.Lock()
 	defer a.fedMu.Unlock()
-	// The source's active rows after the request, counted from memory.
+	// The source's rows after the request, counted from memory without a
+	// scan (review L-2): the rows held, which include those expired since
+	// the last sweep (at most PeerAdmitSweepEvery ago).
 	a.mu.Lock()
-	active := 0
-	for _, m := range a.rows {
-		if exp, ok := m[origin]; ok && exp > nowMS {
-			active++
-		}
-	}
+	active := a.perOrigin[origin]
 	for _, it := range items {
-		exp, had := a.rows[it.ep][origin]
-		wasActive := had && exp > nowMS
+		_, had := a.rows[it.ep][origin]
 		switch {
-		case it.exp > 0 && !wasActive:
+		case it.exp > 0 && !had:
 			active++
-		case it.exp == 0 && wasActive:
+		case it.exp == 0 && had:
 			active--
 		}
 	}
@@ -1312,17 +1370,12 @@ func (s *Server) sweepExpiredAdmissions(now time.Time) {
 	var ended []endpointKey
 	a.mu.Lock()
 	for ep, m := range a.rows {
-		any, live := false, false
+		any := false
 		for origin, exp := range m {
 			if exp <= n {
-				delete(m, origin)
+				a.deleteRowLocked(ep, origin)
 				any = true
-			} else {
-				live = true
 			}
-		}
-		if !live {
-			delete(a.rows, ep)
 		}
 		if any && !a.admittedLocked(ep, n) {
 			ended = append(ended, ep)
