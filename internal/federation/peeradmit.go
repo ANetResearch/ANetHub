@@ -239,15 +239,34 @@ func (s *Service) RosterRelayPeers() []Peer {
 type RelayHub struct {
 	AID, URL, Region string
 	QADPort          uint16
-	// State is up when the hub's newest record held here says so, down
-	// otherwise (no record, or a record that says down). This hub's own
-	// entry is the caller's to state: no hub fetches its own record.
+	// State is up when the hub's newest record held here says so and is
+	// fresh (freshRelayRecord), down otherwise. This hub's own entry is the
+	// caller's to state: no hub fetches its own record.
 	State string
 }
 
+// freshRelayRecord is the record of hub aid when it is fresh enough to
+// state a relay up (final check F-1): not expired (exp is at most 6 h after
+// signing, 3.4.3) and fetched within RecordServeMaxAge, the age past which
+// /v4/hubs no longer serves a record (3.4.4). A hub that stopped answering
+// keeps no relay listed up on an old record.
+func (s *Service) freshRelayRecord(aid string) (*fedroster.Record, bool) {
+	if s.roster == nil {
+		return nil, false
+	}
+	now := s.now()
+	s.roster.mu.Lock()
+	defer s.roster.mu.Unlock()
+	h := s.roster.records[aid]
+	if h == nil || now.Sub(h.fetched) > RecordServeMaxAge || uint64(now.UnixMilli()) >= h.rec.Exp {
+		return nil, false
+	}
+	return h.rec, true
+}
+
 // RosterRelays lists every hub of the usable roster with the role relay and
-// a relay URL, in roster order (3.4.4, GET /v4/relays); none without a
-// usable roster.
+// a relay URL, in roster order (3.4.4, GET /v4/relays), each up only on a
+// fresh record that says so; none without a usable roster.
 func (s *Service) RosterRelays() []RelayHub {
 	r, ok := s.UsableRoster()
 	if !ok {
@@ -259,7 +278,7 @@ func (s *Service) RosterRelays() []RelayHub {
 			continue
 		}
 		e := RelayHub{AID: h.AID, URL: h.Relay, Region: h.Region, QADPort: h.QADPort, State: fedroster.StateDown}
-		if rec, ok := s.PeerRecord(h.AID); ok && rec.Relay != nil && rec.Relay.State == fedroster.StateUp {
+		if rec, ok := s.freshRelayRecord(h.AID); ok && rec.Relay != nil && rec.Relay.State == fedroster.StateUp {
 			e.State = fedroster.StateUp
 		}
 		out = append(out, e)

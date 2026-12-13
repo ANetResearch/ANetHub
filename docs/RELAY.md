@@ -301,8 +301,9 @@ changes neither bans nor admissions. The operator adopts it with `peer ban --fro
 
 Anonymous; `{"relays": [{"hub", "url", "qad_port", "region", "state"}]}`, `Cache-Control: max-age=300`.
 The list is every hub of the usable roster with the role `relay` and a relay URL, in roster order; its
-state is `up` when the hub's newest record held here says so and `down` otherwise, and this hub's own
-entry states its edge listener (`up` while it serves). Without a usable roster the list is empty.
+state is `up` when the hub's newest record held here says so and is fresh (unexpired, and fetched within
+the last 2 hours, the age past which `/v4/hubs` no longer serves a record), and `down` otherwise; this
+hub's own entry states its edge listener (`up` while it serves). Without a usable roster the list is empty.
 
 ## The hub record
 

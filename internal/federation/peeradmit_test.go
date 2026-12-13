@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
 	"github.com/ANetResearch/ANetCore/relayauth"
 
 	"github.com/ANetResearch/ANetHub/internal/wire3"
@@ -567,5 +569,85 @@ func TestFedPeerAdmitRate(t *testing.T) {
 	}
 	if code, out, _ := do(t, b.fedV4(c, relayauth.ActionFedPeerAdmit, "/fed/v4/peer-admit", body)); code != 200 {
 		t.Fatalf("another peer: %d %s", code, out)
+	}
+}
+
+// Final check F-1: GET /v4/relays states a relay up only on a fresh record
+// that says so: unexpired (3.4.3) and fetched within RecordServeMaxAge, the
+// age past which /v4/hubs no longer serves a record (3.4.4).
+func TestRosterRelaysNeedAFreshRecord(t *testing.T) {
+	dir := t.TempDir()
+	id, err := incept(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := incept(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(dir, Config{Delivery: "allowlist", Witness: "off", RosterPeers: true}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	key := bookKey("relays-fresh")
+	if err := svc.EnableRoster(dir, []ed25519.PublicKey{pubOf(key)}, 0); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	clock := start
+	svc.now = func() time.Time { return clock }
+	issued := uint64(start.UnixMilli()) - 1000
+	doc := map[string]any{"format": fedroster.RosterFormat, "seq": 1, "issued": issued, "expires": issued + 20*24*3600*1000,
+		"next_key": "", "hubs": []map[string]any{
+			{"aid": id.AID, "api": "https://hub0.example.org", "region": "cn-east", "roles": []string{fedroster.RoleMailbox}},
+			{"aid": other.AID, "api": "https://hub1.example.org", "relay": "https://relay1.example.org:8443/", "qad_port": 7842,
+				"region": "cn-east", "roles": []string{fedroster.RoleMailbox, fedroster.RoleRelay}},
+		}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteIncoming(dir, fedroster.Signed{Bytes: raw, Sig: fedroster.SignRoster(key, raw)}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := svc.Roster().ImportIncoming(); err != nil || !changed {
+		t.Fatalf("the roster: %v %v", changed, err)
+	}
+	hold := func(state string, exp, fetched time.Time) {
+		svc.roster.mu.Lock()
+		svc.roster.records[other.AID] = &heldRecord{rec: &fedroster.Record{AID: other.AID, Exp: uint64(exp.UnixMilli()),
+			Relay: &fedroster.RecordRelay{URL: "https://relay1.example.org:8443/", QADPort: 7842, State: state}}, fetched: fetched}
+		svc.roster.mu.Unlock()
+	}
+	stateNow := func() string {
+		list := svc.RosterRelays()
+		if len(list) != 1 || list[0].AID != other.AID || list[0].QADPort != 7842 {
+			t.Fatalf("relays %+v", list)
+		}
+		return list[0].State
+	}
+	if got := stateNow(); got != fedroster.StateDown {
+		t.Fatalf("without a record: %s", got)
+	}
+	hold(fedroster.StateUp, start.Add(6*time.Hour), start)
+	if got := stateNow(); got != fedroster.StateUp {
+		t.Fatalf("a fresh record that says up: %s", got)
+	}
+	clock = start.Add(RecordServeMaxAge - time.Second)
+	if got := stateNow(); got != fedroster.StateUp {
+		t.Fatalf("a record fetched within %v: %s", RecordServeMaxAge, got)
+	}
+	clock = start.Add(RecordServeMaxAge + time.Second)
+	if got := stateNow(); got != fedroster.StateDown {
+		t.Fatalf("a record fetched more than %v ago: %s", RecordServeMaxAge, got)
+	}
+	hold(fedroster.StateUp, clock.Add(-time.Millisecond), clock)
+	if got := stateNow(); got != fedroster.StateDown {
+		t.Fatalf("an expired record: %s", got)
+	}
+	hold(fedroster.StateDown, clock.Add(time.Hour), clock)
+	if got := stateNow(); got != fedroster.StateDown {
+		t.Fatalf("a fresh record that says down: %s", got)
 	}
 }
