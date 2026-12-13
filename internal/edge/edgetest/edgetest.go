@@ -111,6 +111,34 @@ func newClient(conn *websocket.Conn, key ed25519.PrivateKey, depth int) *Client 
 // ID is the client's endpoint ID.
 func (c *Client) ID() []byte { return c.Key.Public().(ed25519.PublicKey) }
 
+// DialUnauthenticated upgrades a connection to the relay at relayURL and
+// stops there: it reads the server's challenge and never answers, as a
+// client that holds one of the relay's unauthenticated places would. Close
+// ends it; Ended reports when the relay or the edge closed it.
+func DialUnauthenticated(ctx context.Context, relayURL string, o Options) (*Client, error) {
+	conn, err := upgrade(ctx, relayURL, o, subprotocolV3)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(conn, nil, o.QueueDepth), nil
+}
+
+// upgrade opens the WebSocket of relayURL's relay path.
+func upgrade(ctx context.Context, relayURL string, o Options, proto string) (*websocket.Conn, error) {
+	dial := strings.Replace(strings.TrimSuffix(relayURL, "/"), "https://", "wss://", 1) + "/" + relayPath
+	tr := &http.Transport{TLSClientConfig: o.TLS, ForceAttemptHTTP2: false}
+	if o.LocalAddr != "" {
+		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(o.LocalAddr)}}
+		tr.DialContext = d.DialContext
+	}
+	conn, _, err := websocket.Dial(ctx, dial, &websocket.DialOptions{HTTPClient: &http.Client{Transport: tr}, Subprotocols: []string{proto}})
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(maxFrame)
+	return conn, nil
+}
+
 // Dial connects to the relay at relayURL (https://host:port/) as key and
 // completes the protocol v3 handshake.
 func Dial(ctx context.Context, relayURL string, key ed25519.PrivateKey, o Options) (*Client, error) {
@@ -132,18 +160,10 @@ func Dial(ctx context.Context, relayURL string, key ed25519.PrivateKey, o Option
 	if proto == "" {
 		proto = subprotocolV3
 	}
-	dial := strings.Replace(strings.TrimSuffix(relayURL, "/"), "https://", "wss://", 1) + "/" + relayPath
-	tr := &http.Transport{TLSClientConfig: o.TLS, ForceAttemptHTTP2: false}
-	if o.LocalAddr != "" {
-		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(o.LocalAddr)}}
-		tr.DialContext = d.DialContext
-	}
-	hc := &http.Client{Transport: tr}
-	conn, _, err := websocket.Dial(ctx, dial, &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{proto}})
+	conn, err := upgrade(ctx, relayURL, o, proto)
 	if err != nil {
 		return nil, err
 	}
-	conn.SetReadLimit(maxFrame)
 	if conn.Subprotocol() != subprotocolV3 {
 		conn.Close(websocket.StatusProtocolError, "")
 		return nil, fmt.Errorf("%w: subprotocol %q", ErrDenied, conn.Subprotocol())

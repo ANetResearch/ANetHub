@@ -146,12 +146,12 @@ func TestRelayTenThousandClients(t *testing.T) {
 			var err error
 			for try := 0; try < 3; try++ {
 				dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
-				// Each client from its own loopback address, 250 to an
-				// IPv4 /24, as from many hosts: the edge bounds the
-				// connections of one address and one /24 that are not
-				// yet established.
+				// Each client from its own loopback address, consecutive
+				// clients in 64 different IPv4 /24s, as from many hosts:
+				// the edge bounds the connections of one address and one
+				// /24 that are not yet authenticated.
 				o := opts
-				o.LocalAddr = fmt.Sprintf("127.1.%d.%d", i/250, i%250+1)
+				o.LocalAddr = fmt.Sprintf("127.%d.%d.%d", 1+i%64, (i/64)/250, (i/64)%250+1)
 				c, err = edgetest.Dial(dctx, relayURL, keys[i], o)
 				dcancel()
 				if err == nil {

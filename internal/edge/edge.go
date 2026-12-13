@@ -124,6 +124,13 @@ type Config struct {
 	// IdleTimeout overrides the 30 seconds after which a keep-alive
 	// connection without a request is closed (tests).
 	IdleTimeout time.Duration
+	// RelayAuthPerAddr and RelayAuthPerNet bound the upgraded relay
+	// connections not yet authenticated per source address and per IPv4
+	// /24 or IPv6 /48 (zero: DefaultRelayAuthPerAddr, DefaultRelayAuthPerNet);
+	// RelayAuthTimeout overrides the 10 seconds after which one that has
+	// not authenticated is closed (tests).
+	RelayAuthPerAddr, RelayAuthPerNet int
+	RelayAuthTimeout                  time.Duration
 }
 
 // Edge is a running edge listener.
@@ -180,7 +187,17 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = idleTimeout
 	}
-	access := relayserver.WithAccessControl(func(_ context.Context, id key.EndpointID) error {
+	if cfg.RelayAuthPerAddr <= 0 {
+		cfg.RelayAuthPerAddr = DefaultRelayAuthPerAddr
+	}
+	if cfg.RelayAuthPerNet <= 0 {
+		cfg.RelayAuthPerNet = DefaultRelayAuthPerNet
+	}
+	if cfg.RelayAuthTimeout <= 0 {
+		cfg.RelayAuthTimeout = relayAuthTimeout
+	}
+	access := relayserver.WithAccessControl(func(ctx context.Context, id key.EndpointID) error {
+		authDecided(ctx)
 		b := id.Bytes()
 		if cfg.Admitted(b[:]) {
 			return nil
@@ -188,7 +205,8 @@ func New(cfg Config) (*Edge, error) {
 		return errNotAdmitted
 	})
 	if cfg.AdmittedUntil != nil {
-		access = relayserver.WithAccessExpiry(func(_ context.Context, id key.EndpointID) (time.Time, error) {
+		access = relayserver.WithAccessExpiry(func(ctx context.Context, id key.EndpointID) (time.Time, error) {
+			authDecided(ctx) // the handshake has authenticated id (re-check R-1)
 			b := id.Bytes()
 			if until, ok := cfg.AdmittedUntil(b[:]); ok {
 				return until, nil
@@ -209,7 +227,7 @@ func New(cfg Config) (*Edge, error) {
 	}
 	e := &Edge{
 		cfg: cfg, relay: relayserver.NewWithOptions(opts...), done: make(chan struct{}),
-		conns: newConnLimiter(cfg.MaxConns, cfg.MaxPendingPerAddr, cfg.MaxPendingPerNet),
+		conns: newConnLimiter(cfg.MaxConns, cfg.MaxPendingPerAddr, cfg.MaxPendingPerNet, cfg.RelayAuthPerAddr, cfg.RelayAuthPerNet),
 	}
 	if err := e.relay.SetRelayURLs(u); err != nil {
 		return nil, fmt.Errorf("edge: --relay-url: %w", err)
@@ -222,7 +240,7 @@ func New(cfg Config) (*Edge, error) {
 // 404 not_found in the wire-3 error body.
 func (e *Edge) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/"+relay.RelayRelativePath, e.relay)
+	mux.Handle("/"+relay.RelayRelativePath, e.conns.relayAuthGate(e.relay, e.cfg.RelayAuthTimeout))
 	mux.Handle("/"+relay.RelayProbeRelativePath, e.relay)
 	if e.cfg.Push != nil {
 		mux.Handle("/v4/push", e.cfg.Push)
@@ -272,6 +290,7 @@ func (e *Edge) Serve(ln net.Listener) error {
 		IdleTimeout:       e.cfg.IdleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ConnState:         e.conns.connState,
+		ConnContext:       connContext,
 		// HTTP/1.1 only: no HTTP/2 over TLS.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		// No access log, and no TLS handshake or protocol error naming a
@@ -335,22 +354,25 @@ func (e *Edge) RunCertReload(ctx context.Context, every time.Duration) {
 func (e *Edge) Counters() map[string]int64 {
 	r := e.relay.Snapshot()
 	out := map[string]int64{
-		"relay_clients":             int64(e.relay.Clients()),
-		"relay_accepted":            int64(r["clients_accepted"]),
-		"relay_denied":              int64(r["clients_denied"]),
-		"relay_refused_full":        int64(r["clients_refused_full"]),
-		"relay_disconnected":        int64(r["clients_disconnected"]),
-		"relay_expired":             int64(r["clients_expired"]),
-		"relay_datagrams":           int64(r["datagrams_forwarded"]),
-		"relay_dropped":             int64(r["datagrams_dropped"]),
-		"relay_unsolicited_dropped": int64(r["datagrams_unsolicited_dropped"]),
-		"relay_inbound_dropped":     int64(r["datagrams_inbound_dropped"]),
-		"edge_conns":                0,
-		"edge_conns_pending":        0,
-		"edge_refused_total":        e.conns.refusedTotal.Load(),
-		"edge_refused_pending":      e.conns.refusedPending.Load(),
-		"edge_cert_reloads":         e.cfg.Certs.reloads.Load(),
-		"edge_cert_reload_failures": e.cfg.Certs.failed.Load(),
+		"relay_clients":              int64(e.relay.Clients()),
+		"relay_accepted":             int64(r["clients_accepted"]),
+		"relay_denied":               int64(r["clients_denied"]),
+		"relay_refused_full":         int64(r["clients_refused_full"]),
+		"relay_disconnected":         int64(r["clients_disconnected"]),
+		"relay_expired":              int64(r["clients_expired"]),
+		"relay_datagrams":            int64(r["datagrams_forwarded"]),
+		"relay_dropped":              int64(r["datagrams_dropped"]),
+		"relay_unsolicited_dropped":  int64(r["datagrams_unsolicited_dropped"]),
+		"relay_inbound_dropped":      int64(r["datagrams_inbound_dropped"]),
+		"edge_conns":                 0,
+		"edge_conns_pending":         0,
+		"edge_refused_total":         e.conns.refusedTotal.Load(),
+		"edge_refused_pending":       e.conns.refusedPending.Load(),
+		"edge_relay_unauthenticated": int64(e.conns.relayAuthCount()),
+		"edge_refused_relay_auth":    e.conns.refusedRelayAuth.Load(),
+		"edge_relay_auth_timeouts":   e.conns.relayAuthTimeouts.Load(),
+		"edge_cert_reloads":          e.cfg.Certs.reloads.Load(),
+		"edge_cert_reload_failures":  e.cfg.Certs.failed.Load(),
 	}
 	open, pending := e.conns.counts()
 	out["edge_conns"], out["edge_conns_pending"] = int64(open), int64(pending)

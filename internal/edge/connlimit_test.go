@@ -2,6 +2,7 @@ package edge_test
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -149,4 +150,79 @@ func waitCounter(t *testing.T, te *testEdge, name string, want int64) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// Re-check R-1: an upgraded relay connection that has not authenticated
+// stays in its address's and network's counts, takes a place among the
+// unauthenticated relay connections of its address and network (503 past
+// their share), and is closed when it does not authenticate in time; one that
+// authenticates leaves those counts. One address can no longer hold the
+// relay's 256 unauthenticated places.
+func TestEdgeBoundsUnauthenticatedRelayConnections(t *testing.T) {
+	te := newTestEdge(t, func(c *edge.Config) {
+		c.RelayAuthPerAddr, c.RelayAuthPerNet, c.RelayAuthTimeout = 2, 3, 700*time.Millisecond
+		c.IdleTimeout = 700 * time.Millisecond // the keep-alive connections of the refused upgrades
+	})
+	ctx := testCtx(t, 20*time.Second)
+	stall := func(local string) (*edgetest.Client, error) {
+		return edgetest.DialUnauthenticated(ctx, te.url, edgetest.Options{TLS: te.tlsConfig(), LocalAddr: local})
+	}
+	var stalled []*edgetest.Client
+	for _, local := range []string{"127.0.0.1", "127.0.0.1", "127.0.0.2"} {
+		c, err := stall(local)
+		if err != nil {
+			t.Fatalf("an unauthenticated relay connection from %s within its share: %v", local, err)
+		}
+		defer c.Close()
+		stalled = append(stalled, c)
+	}
+	if _, err := stall("127.0.0.1"); err == nil {
+		t.Fatal("a third unauthenticated relay connection from one address was upgraded")
+	}
+	if _, err := stall("127.0.0.2"); err == nil {
+		t.Fatal("a fourth unauthenticated relay connection from one /24 was upgraded")
+	}
+	got := te.e.Counters()
+	// Pending: the three upgraded handshakes, still counted after the
+	// upgrade, and the refused upgrades' connections if their clients kept
+	// them open.
+	if got["edge_relay_unauthenticated"] != 3 || got["edge_conns_pending"] < 3 || got["edge_refused_relay_auth"] != 2 {
+		t.Fatalf("counters with three stalled handshakes: %v", got)
+	}
+	// A client of another /24 authenticates meanwhile.
+	k := newKey(t)
+	te.admit(k.Public().(ed25519.PublicKey), true)
+	other, err := te.dial(ctx, k, edgetest.Options{LocalAddr: "127.0.1.1"})
+	if err != nil {
+		t.Fatalf("a client of another /24: %v", err)
+	}
+	defer other.Close()
+	// The stalled handshakes are closed at the timeout.
+	for i, c := range stalled {
+		select {
+		case <-c.Ended():
+		case <-time.After(3 * time.Second):
+			t.Fatalf("stalled handshake %d lives 3 s past the timeout", i)
+		}
+	}
+	waitCounter(t, te, "edge_relay_unauthenticated", 0)
+	waitCounter(t, te, "edge_conns_pending", 0)
+	if got := te.e.Counters()["edge_relay_auth_timeouts"]; got != 3 {
+		t.Fatalf("edge_relay_auth_timeouts %d, want 3", got)
+	}
+	// Authenticated clients leave the counts: more of them from one
+	// address than its share of unauthenticated connections.
+	for i := 0; i < 4; i++ {
+		te.connected(ctx)
+	}
+	got = te.e.Counters()
+	if got["edge_relay_unauthenticated"] != 0 || got["edge_conns_pending"] != 0 || got["relay_clients"] != 5 {
+		t.Fatalf("counters with five sessions: %v", got)
+	}
+	// A refused handshake (not admitted) also leaves them.
+	if _, err := te.dial(ctx, newKey(t), edgetest.Options{}); !errors.Is(err, edgetest.ErrDenied) {
+		t.Fatalf("a client not admitted: %v", err)
+	}
+	waitCounter(t, te, "edge_relay_unauthenticated", 0)
+	waitCounter(t, te, "edge_conns_pending", 0)
 }

@@ -1,12 +1,14 @@
 package edge
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Connection bounds of the edge listener (review M-2). The listener is not
@@ -24,6 +26,14 @@ import (
 //     bound and the channels' budgets (docs/PUSH.md).
 //
 // A connection past a bound is closed at once, before the TLS handshake.
+//
+// A /relay connection is upgraded before the relay authenticates it, and
+// until then it holds one of the relay's 256 unauthenticated slots (re-check
+// R-1). It therefore stays in its address's and network's counts after the
+// upgrade, until the relay's access decision has run; it also counts toward
+// a smaller share of unauthenticated relay connections per address and per
+// network, and it is closed when it has not authenticated within
+// relayAuthTimeout.
 const (
 	// DefaultMaxPendingPerAddr is the connections one source address may
 	// hold that are not established WebSockets.
@@ -35,6 +45,14 @@ const (
 	fdReserve = 8192
 	// minMaxConns is the least total the descriptor limit can lower it to.
 	minMaxConns = 1024
+	// DefaultRelayAuthPerAddr and DefaultRelayAuthPerNet are the
+	// unauthenticated relay connections one source address and one IPv4
+	// /24 or IPv6 /48 may hold: a share of the relay's 256.
+	DefaultRelayAuthPerAddr = 8
+	DefaultRelayAuthPerNet  = 32
+	// relayAuthTimeout is how long an upgraded relay connection may take to
+	// authenticate; a client completes the handshake in one round trip.
+	relayAuthTimeout = 10 * time.Second
 )
 
 // defaultMaxConns is the total of connections the edge holds: the
@@ -51,20 +69,68 @@ func defaultMaxConns() int {
 // connLimiter holds the counts of the edge's connections.
 type connLimiter struct {
 	maxTotal, maxAddr, maxNet int
+	// maxAuthAddr and maxAuthNet bound the unauthenticated relay
+	// connections per address and network.
+	maxAuthAddr, maxAuthNet int
 
 	mu      sync.Mutex
 	open    int
 	pending map[netip.Addr]int
 	pendNet map[netip.Prefix]int
+	auth    map[netip.Addr]int
+	authNet map[netip.Prefix]int
 
-	refusedTotal, refusedPending atomic.Int64
+	refusedTotal, refusedPending, refusedRelayAuth, relayAuthTimeouts atomic.Int64
 }
 
-func newConnLimiter(total, perAddr, perNet int) *connLimiter {
+func newConnLimiter(total, perAddr, perNet, authPerAddr, authPerNet int) *connLimiter {
 	return &connLimiter{
-		maxTotal: total, maxAddr: perAddr, maxNet: perNet,
+		maxTotal: total, maxAddr: perAddr, maxNet: perNet, maxAuthAddr: authPerAddr, maxAuthNet: authPerNet,
 		pending: map[netip.Addr]int{}, pendNet: map[netip.Prefix]int{},
+		auth: map[netip.Addr]int{}, authNet: map[netip.Prefix]int{},
 	}
+}
+
+// enterRelayAuth counts c as an unauthenticated relay connection, or
+// reports false when its address or network holds its share.
+func (l *connLimiter) enterRelayAuth(c *trackedConn) bool {
+	if !c.addr.IsValid() {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.auth[c.addr] >= l.maxAuthAddr || l.authNet[c.nw] >= l.maxAuthNet {
+		l.refusedRelayAuth.Add(1)
+		return false
+	}
+	l.auth[c.addr]++
+	l.authNet[c.nw]++
+	return true
+}
+
+// leaveRelayAuth takes c out of the unauthenticated relay counts.
+func (l *connLimiter) leaveRelayAuth(c *trackedConn) {
+	if !c.addr.IsValid() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.auth[c.addr]--; l.auth[c.addr] <= 0 {
+		delete(l.auth, c.addr)
+	}
+	if l.authNet[c.nw]--; l.authNet[c.nw] <= 0 {
+		delete(l.authNet, c.nw)
+	}
+}
+
+// relayAuthCount is the unauthenticated relay connections counted.
+func (l *connLimiter) relayAuthCount() (n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, v := range l.auth {
+		n += v
+	}
+	return n
 }
 
 // sourceNet is the network a source address counts toward.
@@ -141,6 +207,10 @@ type trackedConn struct {
 	nw      netip.Prefix
 	estOnce sync.Once
 	clOnce  sync.Once
+	// held keeps the connection in its pending counts past the upgrade, as
+	// an unauthenticated relay connection (relayAuthGate); hijacked is set
+	// at the upgrade.
+	held, hijacked atomic.Bool
 }
 
 func (c *trackedConn) markEstablished() { c.estOnce.Do(func() { c.l.established(c) }) }
@@ -182,6 +252,87 @@ func (l *connLimiter) connState(c net.Conn, st http.ConnState) {
 		c = tc.NetConn()
 	}
 	if t, ok := c.(*trackedConn); ok {
-		t.markEstablished()
+		t.hijacked.Store(true)
+		if !t.held.Load() {
+			t.markEstablished()
+		}
 	}
+}
+
+// connCtxKey carries the connection's *trackedConn in a request's context.
+type connCtxKey struct{}
+
+// connContext is the http.Server's ConnContext: it puts the counted
+// connection in the context of its requests.
+func connContext(ctx context.Context, c net.Conn) context.Context {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	if t, ok := c.(*trackedConn); ok {
+		return context.WithValue(ctx, connCtxKey{}, t)
+	}
+	return ctx
+}
+
+// relayAuth is an unauthenticated relay connection's state, in its
+// request's context: done runs once, at the relay's access decision or when
+// the handler returns.
+type relayAuth struct {
+	decided atomic.Bool
+	done    func()
+	timer   *time.Timer
+}
+
+type relayAuthKey struct{}
+
+// authDecided is called from the relay's access decision with the context
+// of the handshake: the connection has authenticated, and leaves the
+// unauthenticated counts and its pending counts.
+func authDecided(ctx context.Context) {
+	if a, ok := ctx.Value(relayAuthKey{}).(*relayAuth); ok {
+		a.decided.Store(true)
+		a.timer.Stop()
+		a.done()
+	}
+}
+
+// relayAuthGate wraps the relay's handler for /relay: the connection takes
+// a place among the unauthenticated relay connections of its address and
+// network (503 when they hold their share), stays in its pending counts past
+// the upgrade, and is closed when the relay has not decided its access
+// within timeout.
+func (l *connLimiter) relayAuthGate(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tc, _ := r.Context().Value(connCtxKey{}).(*trackedConn)
+		if tc == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !l.enterRelayAuth(tc) {
+			http.Error(w, "too many unauthenticated relay connections", http.StatusServiceUnavailable)
+			return
+		}
+		tc.held.Store(true)
+		done := sync.OnceFunc(func() {
+			l.leaveRelayAuth(tc)
+			tc.held.Store(false)
+			// An upgraded connection is a relay session now (or ending);
+			// one the relay answered without an upgrade stays a pending
+			// HTTP connection.
+			if tc.hijacked.Load() {
+				tc.markEstablished()
+			}
+		})
+		a := &relayAuth{done: done}
+		a.timer = time.AfterFunc(timeout, func() {
+			if a.decided.Load() {
+				return
+			}
+			l.relayAuthTimeouts.Add(1)
+			_ = tc.Close() // the relay's handshake fails and its handler returns
+		})
+		defer a.timer.Stop()
+		defer done()
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), relayAuthKey{}, a)))
+	})
 }
