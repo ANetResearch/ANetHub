@@ -120,14 +120,14 @@ func init() {
 		// fetched every hour, and one event channel is kept to each peer.
 		go fed.RunRosterGossip(ctx)
 		go fed.RunEvents(ctx, d.srv0.PeerRowsGoneFrom)
-		// Expired standby mailboxes are deleted with their rows, and so
-		// are those whose witness left the roster: hourly, and at once
-		// when a new roster is held.
+		// Expired standby mailboxes are deleted with their rows, and those
+		// whose witness left the roster are given at most 7 more days:
+		// hourly, and at once when a new roster is held.
 		go d.srv0.RunStandbyJanitor(ctx.Done(), time.Hour)
 		fed.Roster().OnRoster(func(*fedroster.Roster) {
 			go func() {
 				if _, err := d.srv0.PurgeExpiredStandby(time.Now()); err != nil {
-					log.Printf("hub: deleting the standby mailboxes of removed witnesses: %v", err)
+					log.Printf("hub: the standby janitor after a new roster: %v", err)
 				}
 			}()
 		})

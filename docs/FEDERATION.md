@@ -140,8 +140,9 @@ specification gives no values for these bounds; they are proposed here.
 ### Effects
 
 - The standby identity is authenticated for `poll`, `ack`, `push` (`sub`), `keys`, `revoke` and
-  `peer_token`. When the notice is more than 7 days old the row is stale: `keys` and `peer_token` are
-  refused 403 `standby_notice_stale`, while draining and revocations stay open.
+  `peer_token`. When the notice is more than 7 days old, or while the roster no longer lists the row's
+  witness at all, the row is stale: `keys` and `peer_token` are refused 403 `standby_notice_stale`, while
+  draining and revocations stay open.
 - `poll` answers carry no notice (`key_state_notice_error` `not_witness`). `session` is not offered.
 - The mailbox holds at most 500 rows and 128 MiB (`mailbox_full`). Forwards and local sends to a standby
   identity are checked against its stored mailbox key exactly as for a registered agent.
@@ -156,8 +157,13 @@ specification gives no values for these bounds; they are proposed here.
 - Every replacement of the row's key history and every deletion of the row is reported to the push
   channel: a subscription verified against the old row ends with `sub_err` `unauthorized`, or
   `unknown_aid` when the row is gone.
-- The janitor deletes a row and its mailbox at the end of `exp_day`, and every row whose witness is no
-  longer a roster hub with the role `mailbox`: hourly and when a new roster is held, in batches.
+- The janitor runs hourly and when a new roster is held. It sets `exp_day` to at most the current UTC
+  day plus 7 for every row whose witness the roster no longer lists, so that a node offline at that
+  moment can still drain its mail, and deletes in batches every row whose `exp_day` has ended, with its
+  mailbox. If the witness returns to the roster, the next daily re-post sets `exp_day` from its notice
+  again. A witness that stays in the roster but loses the role `mailbox` only closes registration under
+  it (check 4); its rows run out through the age of their notice, so that a mistaken roster edit drops
+  no mail.
 - The identity is absent from `/agents`, `/directory:bucket`, `/a2a/v1/agents`, cards, reviews and stats.
 
 `POST /v4/mailbox/standby:leave` (relayauth `standby_leave`, body `{}`) deletes the row at once with its
@@ -183,5 +189,5 @@ the identity is not kept, and a credential signed under another epoch has the re
 |---|---|---|
 | Federation key state, held roster, introducing rosters | `roster-state.json` (and the copy `roster.json`, `roster.json.sig`) | Until replaced by a newer roster or a binary with a higher key epoch |
 | Token keys seen in peer records | `record-tokens.json` | Pruned when a hub leaves the roster, and to the current and the previous week |
-| Standby rows | `mailbox_standby`: AID, witness AID, key history, notice hour, creation day, end day | Until `standby:leave`, a deactivation, the end of `exp_day`, or the witness leaving the roster |
+| Standby rows | `mailbox_standby`: AID, witness AID, key history, notice hour, creation day, end day | Until `standby:leave`, a deactivation, or the end of `exp_day` (at most 7 days after the witness leaves the roster) |
 | Forwarding hub of a queued row | `relay_message.src_hub` | With the row |

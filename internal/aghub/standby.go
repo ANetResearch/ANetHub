@@ -27,8 +27,8 @@ package aghub
 // standby for it (3.3.5): until a signature verifies under the row's key
 // history, every request is answered as for an AID this hub does not know,
 // at one cost (standbySigned, review H-1). The rows of one witness hub are
-// bounded (standbyWitnessCap) and go when the witness leaves the roster
-// (review M-1).
+// bounded (standbyWitnessCap, review M-1); when the witness leaves the
+// roster they are stale and live at most 7 more days (rev 5).
 
 import (
 	"bytes"
@@ -62,6 +62,11 @@ const (
 	// StandbyDays is how many UTC days after the day of its last notice a
 	// standby row and its mailbox live.
 	StandbyDays = 30
+	// StandbyWitnessGoneDays is how many UTC days after today a row lives
+	// at most once the roster no longer lists its witness (rev 5): it is
+	// stale meanwhile, so that a node offline at that moment can still
+	// drain its mail.
+	StandbyWitnessGoneDays = 7
 	// StandbyPerWitnessPerSecond bounds the standby registrations of the
 	// identities of one witness hub that create a row (or move one to the
 	// witness); a repeated registration of an existing row does not count
@@ -629,40 +634,81 @@ func (s *Server) pushStandbyKEL(aid string, kel []identity.SignedEvent) (KELPush
 // transaction (review L-9).
 const standbyPurgeBatch = 256
 
-// purgeableStandbys are the standby AIDs the janitor deletes: those whose
-// last day ended before today, and, when roster is not nil, those whose
-// witness is no longer a hub with the role mailbox in it (review M-1: the
-// identities of a removed member do not keep their rows for 30 days).
-func (s *Store) purgeableStandbys(today int64, roster *fedroster.Roster) ([]string, error) {
-	rows, err := s.db.Query(`SELECT aid, witness, exp_day FROM mailbox_standby`)
+// expiredStandbys are the standby AIDs whose last day ended before today.
+func (s *Store) expiredStandbys(today int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT aid FROM mailbox_standby WHERE exp_day < ?`, today)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var aid, witness string
-		var exp int64
-		if err := rows.Scan(&aid, &witness, &exp); err != nil {
+		var aid string
+		if err := rows.Scan(&aid); err != nil {
 			return nil, err
 		}
-		if exp < today || roster != nil && !roster.IsMailboxHub(witness) {
-			out = append(out, aid)
-		}
+		out = append(out, aid)
 	}
 	return out, rows.Err()
 }
 
-// PurgeExpiredStandby deletes every standby row whose last day ended before
-// now, and every row whose witness left the usable roster, each with its
-// mailbox, in batches, and tells the push channel. A row of an AID that is
-// registered here meanwhile is dropped without its registration's data.
-func (s *Server) PurgeExpiredStandby(now time.Time) (int, error) {
-	roster, ok := s.usableRoster()
-	if !ok {
-		roster = nil
+// shortenOrphanedStandbys sets exp_day to at most today plus
+// StandbyWitnessGoneDays for every row whose witness roster no longer lists
+// (rev 5), and returns how many rows it changed. A witness that is still
+// listed but lost the role mailbox only closes registration (check 4): its
+// rows run out through staleness, so that a mistaken roster edit drops no
+// mail. A re-post after the witness returns to the roster sets exp_day
+// from its notice again (putStandby).
+func (s *Store) shortenOrphanedStandbys(today int64, roster *fedroster.Roster) (int, error) {
+	last := today + StandbyWitnessGoneDays
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
 	}
-	aids, err := s.store.purgeableStandbys(utcDay(now), roster)
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT aid, witness FROM mailbox_standby WHERE exp_day > ?`, last)
+	if err != nil {
+		return 0, err
+	}
+	var orphans []string
+	for rows.Next() {
+		var aid, witness string
+		if err := rows.Scan(&aid, &witness); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if roster.Hub(witness) == nil {
+			orphans = append(orphans, aid)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, aid := range orphans {
+		if _, err := tx.Exec(`UPDATE mailbox_standby SET exp_day=? WHERE aid=?`, last, aid); err != nil {
+			return 0, err
+		}
+	}
+	return len(orphans), tx.Commit()
+}
+
+// PurgeExpiredStandby is the janitor's run at now. While a usable roster is
+// held, a row whose witness it no longer lists is given at most
+// StandbyWitnessGoneDays more days (rev 5; it is stale meanwhile,
+// standbyWitnessGone). Then every row whose last day ended before now is
+// deleted with its mailbox, in batches, and the push channel is told. A
+// row of an AID that is registered here meanwhile is dropped without its
+// registration's data. It returns how many rows were deleted.
+func (s *Server) PurgeExpiredStandby(now time.Time) (int, error) {
+	today := utcDay(now)
+	if roster, ok := s.usableRoster(); ok {
+		if _, err := s.store.shortenOrphanedStandbys(today, roster); err != nil {
+			return 0, err
+		}
+	}
+	aids, err := s.store.expiredStandbys(today)
 	if err != nil {
 		return 0, err
 	}
@@ -680,6 +726,15 @@ func (s *Server) PurgeExpiredStandby(now time.Time) (int, error) {
 		n += len(deleted)
 	}
 	return n, nil
+}
+
+// standbyWitnessGone reports whether the usable roster no longer lists
+// witness: the rows it vouched for are then stale (rev 5). A role change
+// alone does not make them stale. Without a usable roster nothing is
+// judged.
+func (s *Server) standbyWitnessGone(witness string) bool {
+	roster, ok := s.usableRoster()
+	return ok && roster.Hub(witness) == nil
 }
 
 // RunStandbyJanitor deletes the expired standby rows every interval until
@@ -1069,7 +1124,8 @@ var standbyActions = map[string]bool{
 // gets refuseNotRegistered whether or not a row exists. Once a key of the
 // identity signed, the checks of verifyV2 answer with their own reasons,
 // then the action must be one a standby AID takes, and keys and peer_token
-// are refused standby_notice_stale for a stale row (3.3.6).
+// are refused standby_notice_stale for a stale row: its notice is more than
+// 7 days old, or its witness left the roster (3.3.6, rev 5).
 func (s *Server) authStandby(w http.ResponseWriter, r *http.Request, a v2Auth, action string, limit int64) (authed, bool) {
 	body, f := readRawBody(w, r, limit)
 	if f != nil {
@@ -1095,7 +1151,7 @@ func (s *Server) authStandby(w http.ResponseWriter, r *http.Request, a v2Auth, a
 		refuseNotRegistered(w, a.AID)
 		return authed{}, false
 	}
-	if !drain && row.Stale(s.store.now()) {
+	if !drain && (row.Stale(s.store.now()) || s.standbyWitnessGone(row.Witness)) {
 		wire3.Refuse(w, wire3.ReasonStandbyNoticeStale)
 		return authed{}, false
 	}

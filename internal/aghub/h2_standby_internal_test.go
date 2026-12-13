@@ -649,9 +649,9 @@ func TestStandbyExistenceIsNotRevealed(t *testing.T) {
 // Review M-1: a repeated registration of an existing row is charged to the
 // AID's own bucket and not to its witness's, so one identity repeating its
 // request cannot hold up the others of its witness; the rows of one witness
-// are capped (standbyWitnessCap); a witness that leaves the roster takes
-// its identities' rows with it at the janitor's next run; and a hub the
-// roster does not name a mailbox hub keeps no standby (review L-6).
+// are capped (standbyWitnessCap); the rows of a witness that leaves the
+// roster are stale and deleted within 7 days (rev 5); and a hub the roster
+// does not name a mailbox hub keeps no standby (review L-6).
 func TestStandbyWitnessBounds(t *testing.T) {
 	net, h, s, o := standbyNet(t)
 	frozen := time.Now()
@@ -713,19 +713,76 @@ func TestStandbyWitnessBounds(t *testing.T) {
 	}
 	s.checkStandbyTally(t)
 
-	// h leaves the roster: the janitor deletes its identities' rows and
-	// keeps o's; a hub missing from the roster keeps no standby.
-	r2 := net.signRoster(2, testFedKey("one"), nil, s, o)
-	s.publish(t, r2)
+	// h leaves the roster (rev 5): its identities' rows become stale at
+	// once (keys refused, poll open), the janitor gives them at most 7
+	// more days instead of deleting them, and deletes them after that;
+	// o's rows keep their 30 days. A re-post after h returns refreshes a
+	// row.
+	keysOf := func(x *relayAgent) *httptest.ResponseRecorder {
+		raw, _ := mintKeySetFor(t, x, uint64(s.clock().UnixMilli()))
+		body, _ := json.Marshal(map[string]any{"keys": b64u(raw), "prev_seq": s.storedKeySeq(x.aid)})
+		return s.rootServe(s.signedAt(x.c, relayauth.ActionKeys, http.MethodPost, "/agents/"+x.aid+"/keys", body, 4), standbyIP())
+	}
+	pollOf := func(x *relayAgent) *httptest.ResponseRecorder {
+		return s.rootServe(s.signedAt(x.c, relayauth.ActionPoll, http.MethodPost, "/relay/poll", []byte("{}"), 4), standbyIP())
+	}
+	expOf := func(x *relayAgent) int64 {
+		row, ok, err := s.store.Standby(x.aid)
+		if err != nil || !ok {
+			t.Fatalf("no standby row of %s: %v", x.aid, err)
+		}
+		return row.ExpDay
+	}
+	full := expOf(a)
+	s.publish(t, net.signRoster(2, testFedKey("one"), nil, s, o))
+	if rec := keysOf(a); rec.Code != http.StatusForbidden || reasonOf(rec) != string(wire3.ReasonStandbyNoticeStale) {
+		t.Fatalf("keys of a standby whose witness left the roster: %d %s", rec.Code, rec.Body)
+	}
+	if rec := pollOf(a); rec.Code != http.StatusOK {
+		t.Fatalf("poll of a standby whose witness left the roster: %d %s", rec.Code, rec.Body)
+	}
+	if rec := s.rootServe(s.standbyReq(a.aid, a.c, body(a), 4), standbyIP()); reasonOf(rec) != string(wire3.ReasonStandbyWitnessNotMember) {
+		t.Fatalf("a re-post under a witness that left the roster: %d %s", rec.Code, rec.Body)
+	}
+	today := utcDay(s.clock())
 	n, err := s.srv.PurgeExpiredStandby(s.clock())
+	if err != nil || n != 0 {
+		t.Fatalf("rows deleted at once after their witness left the roster: %d %v", n, err)
+	}
+	if got := expOf(a); got != today+StandbyWitnessGoneDays {
+		t.Fatalf("exp_day of an orphaned row: %d, want %d", got, today+StandbyWitnessGoneDays)
+	}
+	dExp := expOf(d)
+	if dExp <= today+StandbyWitnessGoneDays {
+		t.Fatalf("exp_day of a row whose witness stayed: %d", dExp)
+	}
+	// h returns: the row is no longer stale, and a re-post sets exp_day
+	// from its notice again.
+	s.publish(t, net.signRoster(3, testFedKey("one"), nil, h, s, o))
+	if rec := s.rootServe(s.standbyReq(a.aid, a.c, body(a), 4), standbyIP()); rec.Code != http.StatusOK {
+		t.Fatalf("a re-post after the witness returned: %d %s", rec.Code, rec.Body)
+	}
+	if got := expOf(a); got != full {
+		t.Fatalf("exp_day after the re-post: %d, want %d", got, full)
+	}
+	if rec := keysOf(a); rec.Code != http.StatusOK {
+		t.Fatalf("keys after the witness returned: %d %s", rec.Code, rec.Body)
+	}
+	// h leaves again; 8 days later the janitor deletes its rows.
+	s.publish(t, net.signRoster(4, testFedKey("one"), nil, s, o))
+	if n, err := s.srv.PurgeExpiredStandby(s.clock()); err != nil || n != 0 {
+		t.Fatalf("janitor right after the witness left again: %d %v", n, err)
+	}
+	later := s.clock().Add((StandbyWitnessGoneDays + 1) * 24 * time.Hour)
+	n, err = s.srv.PurgeExpiredStandby(later)
 	if err != nil || n != standbyWitnessBurst { // a and the nine others; b left
-		t.Fatalf("rows deleted after their witness left the roster: %d %v", n, err)
+		t.Fatalf("rows deleted 8 days after their witness left the roster: %d %v", n, err)
 	}
 	if _, ok, _ := s.store.Standby(a.aid); ok {
-		t.Fatal("a row of a removed witness stayed")
+		t.Fatal("a row of a removed witness outlived its 7 days")
 	}
-	if _, ok, _ := s.store.Standby(d.aid); !ok {
-		t.Fatal("a row of a witness still in the roster went")
+	if got := expOf(d); got != dExp {
+		t.Fatalf("exp_day of a row whose witness stayed changed: %d, was %d", got, dExp)
 	}
 	s.checkStandbyTally(t)
 	o.publish(t, net.signRoster(3, testFedKey("one"), nil, s))
@@ -793,5 +850,46 @@ func TestStandbyWitnessCap(t *testing.T) {
 	tl.add("w", -2, -2*StandbyKELBytesPerRow)
 	if len(tl.rows) != 0 || tl.totalRows != 0 || tl.totalBytes != 0 {
 		t.Fatalf("tally after removal: %+v", tl)
+	}
+}
+
+// A witness still in the roster that loses the role mailbox only closes
+// registration under it: its rows are not stale and keep their exp_day,
+// and run out through the age of their notice (rev 5; review re-check).
+func TestStandbyWitnessRoleChange(t *testing.T) {
+	_, h, s, o := standbyNet(t)
+	a := h.witnessedAgent()
+	s.registerStandby(t, h, a)
+	before, _, _ := s.store.Standby(a.aid)
+	now := uint64(time.Now().UnixMilli())
+	doc := map[string]any{"format": "anet-roster/1", "seq": 2, "issued": now - 1000, "expires": now + 20*24*3600*1000, "next_key": ""}
+	var hubs []rosterEntry
+	for _, nd := range []*rosterNode{h, s, o} {
+		roles := []string{fedroster.RoleMailbox}
+		if nd == h {
+			roles = []string{fedroster.RoleSeed}
+		}
+		hubs = append(hubs, rosterEntry{AID: nd.hubAID, API: nd.api, Region: "cn-east", Roles: roles})
+	}
+	doc["hubs"] = hubs
+	raw, _ := json.Marshal(doc)
+	key := testFedKey("one")
+	s.publish(t, fedroster.Signed{Bytes: raw, Sig: fedroster.SignRoster(key, raw)})
+
+	raw2, _ := mintKeySetFor(t, a, uint64(s.clock().UnixMilli()))
+	body, _ := json.Marshal(map[string]any{"keys": b64u(raw2), "prev_seq": s.storedKeySeq(a.aid)})
+	if rec := s.rootServe(s.signedAt(a.c, relayauth.ActionKeys, http.MethodPost, "/agents/"+a.aid+"/keys", body, 4), standbyIP()); rec.Code != http.StatusOK {
+		t.Fatalf("keys of a standby whose witness lost the role mailbox: %d %s", rec.Code, rec.Body)
+	}
+	reg := standbyJSON(t, h, a, a.c.KEL(), h.noticeOf(a), s.storedKeySeq(a.aid))
+	if rec := s.rootServe(s.standbyReq(a.aid, a.c, reg, 4), standbyIP()); reasonOf(rec) != string(wire3.ReasonStandbyWitnessNotMember) {
+		t.Fatalf("a re-post under a witness without the role mailbox: %d %s", rec.Code, rec.Body)
+	}
+	if n, err := s.srv.PurgeExpiredStandby(s.clock()); err != nil || n != 0 {
+		t.Fatalf("janitor: %d %v", n, err)
+	}
+	after, ok, _ := s.store.Standby(a.aid)
+	if !ok || after.ExpDay != before.ExpDay {
+		t.Fatalf("the row after its witness lost the role mailbox: %v %+v", ok, after)
 	}
 }
