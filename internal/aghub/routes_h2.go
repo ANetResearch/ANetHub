@@ -48,10 +48,9 @@ func (s *Server) initH2() {
 	s.h2 = newH2State()
 	s.SetStandbyMailboxes(s.store.StandbyKEL)
 	s.store.OnDeregistered(func(aid string) {
-		if _, err := s.store.db.Exec(`DELETE FROM mailbox_standby WHERE aid=?`, aid); err != nil {
+		if err := s.store.dropStandbyRow(aid); err != nil {
 			log.Printf("hub: dropping the standby row of a deregistered agent: %v", err)
 		}
-		s.store.standbyIdx.invalidate()
 	})
 }
 

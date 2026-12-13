@@ -22,9 +22,17 @@ package aghub
 // Every change of the row tells the push channel (Server.StandbyChanged): a
 // replaced key history ends a standby subscription with sub_err
 // unauthorized, a deleted row with unknown_aid (3.1.3, rev 5).
+//
+// Nobody learns without a key of the identity whether this hub keeps a
+// standby for it (3.3.5): until a signature verifies under the row's key
+// history, every request is answered as for an AID this hub does not know,
+// at one cost (standbySigned, review H-1). The rows of one witness hub are
+// bounded (standbyWitnessCap) and go when the witness leaves the roster
+// (review M-1).
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -55,8 +63,27 @@ const (
 	// standby row and its mailbox live.
 	StandbyDays = 30
 	// StandbyPerWitnessPerSecond bounds the standby registrations of the
-	// identities of one witness hub.
+	// identities of one witness hub that create a row (or move one to the
+	// witness); a repeated registration of an existing row does not count
+	// (review M-1).
 	StandbyPerWitnessPerSecond = 10
+	// StandbyPerAIDPerMinute and StandbyAIDBurst bound the registrations of
+	// one AID ahead of the witness bucket, so that one identity repeating
+	// its own request cannot hold up the others of its witness. The node
+	// re-posts once per UTC day (3.3.4). Proposed by review M-1; the
+	// specification gives no value.
+	StandbyPerAIDPerMinute = 1
+	StandbyAIDBurst        = 5
+	// StandbyWitnessRowsFloor is the least share of MaxStandbyRows one
+	// witness hub's identities may hold: each witness may hold
+	// max(StandbyWitnessRowsFloor, MaxStandbyRows / other mailbox hubs of
+	// the roster) rows (standbyWitnessCap). StandbyKELBytesPerRow is the
+	// key-history budget per row: a witness's rows may hold at most its row
+	// cap times this many bytes of key histories, and the hub at most
+	// MaxStandbyRows times it (1.5 GiB). Proposed by review M-1; the
+	// specification gives no value.
+	StandbyWitnessRowsFloor = 10_000
+	StandbyKELBytesPerRow   = 8 << 10
 	// StandbyBodyLimit bounds a registration's body.
 	StandbyBodyLimit = 1 << 20
 )
@@ -180,20 +207,141 @@ func (s *Store) standbyQuota(tx rowQuerier, to string) (messages int, bytes int6
 	return min(messages, StandbyMailboxMessages), min(bytes, StandbyMailboxBytes), nil
 }
 
+// errStandbyFull is putStandby's refusal of a new row past a bound
+// (standby_full, check 5).
+var errStandbyFull = errors.New("standby-full")
+
+// standbyTally counts the standby rows and the bytes of their key histories
+// per witness hub. It is read and changed under Store.mu only, built from
+// the table at its first use and then kept by every change of a row.
+type standbyTally struct {
+	built      bool
+	rows       map[string]int
+	bytes      map[string]int64
+	totalRows  int
+	totalBytes int64
+}
+
+// ensure builds the tally from the table, inside tx, when it is not built.
+func (t *standbyTally) ensure(tx *sql.Tx) error {
+	if t.built {
+		return nil
+	}
+	rows, err := tx.Query(`SELECT witness, COUNT(*), COALESCE(SUM(length(kel)), 0) FROM mailbox_standby GROUP BY witness`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	t.rows, t.bytes, t.totalRows, t.totalBytes = map[string]int{}, map[string]int64{}, 0, 0
+	for rows.Next() {
+		var w string
+		var n int
+		var b int64
+		if err := rows.Scan(&w, &n, &b); err != nil {
+			return err
+		}
+		t.rows[w], t.bytes[w] = n, b
+		t.totalRows += n
+		t.totalBytes += b
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	t.built = true
+	return nil
+}
+
+// add applies a committed change: rows rows and bytes bytes more for
+// witness (negative for fewer). Nothing is kept before the tally is built.
+func (t *standbyTally) add(witness string, rows int, bytes int64) {
+	if !t.built {
+		return
+	}
+	t.rows[witness] += rows
+	t.bytes[witness] += bytes
+	if t.rows[witness] <= 0 {
+		delete(t.rows, witness)
+		delete(t.bytes, witness)
+	}
+	t.totalRows += rows
+	t.totalBytes += bytes
+}
+
+// admits reports whether a new row of kelBytes bytes for witness stays
+// within the bounds of check 5: MaxStandbyRows and its byte budget for the
+// hub (newRow false: a row moving to witness adds no row to the hub), and
+// witnessCap rows and their byte budget for witness.
+func (t *standbyTally) admits(witness string, kelBytes int64, newRow bool, witnessCap int) bool {
+	if newRow && (t.totalRows >= MaxStandbyRows || t.totalBytes+kelBytes > int64(MaxStandbyRows)*StandbyKELBytesPerRow) {
+		return false
+	}
+	return t.rows[witness] < witnessCap && t.bytes[witness]+kelBytes <= int64(witnessCap)*StandbyKELBytesPerRow
+}
+
+// standbyWitnessCap is how many standby rows the identities of one witness
+// hub may hold at this hub under roster: MaxStandbyRows shared among the
+// roster's mailbox hubs other than this one, at least
+// StandbyWitnessRowsFloor (review M-1).
+func standbyWitnessCap(roster *fedroster.Roster, self string) int {
+	n := 0
+	if roster != nil {
+		for _, h := range roster.Hubs {
+			if h.AID != self && roster.IsMailboxHub(h.AID) {
+				n++
+			}
+		}
+	}
+	return max(StandbyWitnessRowsFloor, MaxStandbyRows/max(n, 1))
+}
+
+// standbyWitnessCapOf is standbyWitnessCap; a test lowers it.
+var standbyWitnessCapOf = standbyWitnessCap
+
+// deleteStandbyRowTx deletes aid's standby row inside tx and returns its
+// witness and key-history size for the tally; existed is false when there
+// was no row.
+func deleteStandbyRowTx(tx *sql.Tx, aid string) (witness string, kelBytes int64, existed bool, err error) {
+	err = tx.QueryRow(`DELETE FROM mailbox_standby WHERE aid=? RETURNING witness, length(kel)`, aid).Scan(&witness, &kelBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	return witness, kelBytes, err == nil, err
+}
+
+// dropStandbyRow deletes aid's standby row alone (its registration owned
+// the mailbox, the key set and the revocations): the OnDeregistered
+// callback of initH2.
+func (s *Store) dropStandbyRow(aid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	witness, n, existed, err := deleteStandbyRowTx(tx, aid)
+	if err != nil || !existed {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.standbyTally.add(witness, -1, -n)
+	s.standbyIdx.remove(aid)
+	return nil
+}
+
 // putStandby is check 6 and step 7 of /v4/mailbox/standby under the
 // store's lock: the key set follows the stored one (keys_rollback) and
 // verifies under kel, then the row and the set in one transaction. It
 // writes only what changed and reports whether the row's key history did
 // (or the row is new), which ends a standby subscription made against the
 // old one.
-func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys []byte, prevSeq uint64, now time.Time) (kelChanged bool, err error) {
-	signed, err := seal.UnmarshalSignedEncKeySet(rawKeys)
-	if err != nil {
-		return false, keysInvalid("it does not decode as a signed key set ("+err.Error()+")", "publish the set as anet encodes it")
-	}
-	canon, err := signed.Marshal()
-	if err != nil {
-		return false, keysInvalid("it does not encode again ("+err.Error()+")", "publish the set as anet encodes it")
+func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys []byte, prevSeq uint64, now time.Time, witnessCap int) (kelChanged bool, err error) {
+	signed, decodeErr := seal.UnmarshalSignedEncKeySet(rawKeys)
+	var canon []byte
+	if decodeErr == nil {
+		canon, decodeErr = signed.Marshal()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -202,6 +350,23 @@ func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys 
 		return false, err
 	}
 	defer tx.Rollback()
+	old, had, err := standbyRow(tx, row.AID)
+	if err != nil {
+		return false, err
+	}
+	// Check 5: a new row, or a row moving to another witness, within the
+	// bounds of the hub and of the witness (review M-1).
+	if !had || old.Witness != row.Witness {
+		if err := s.standbyTally.ensure(tx); err != nil {
+			return false, err
+		}
+		if !s.standbyTally.admits(row.Witness, int64(len(row.KEL)), !had, witnessCap) {
+			return false, errStandbyFull
+		}
+	}
+	if decodeErr != nil {
+		return false, keysInvalid("it does not decode as a signed key set ("+decodeErr.Error()+")", "publish the set as anet encodes it")
+	}
 	seen, storedRaw, err := storedKeys(tx, row.AID)
 	if err != nil {
 		return false, err
@@ -224,10 +389,6 @@ func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys 
 	if err := checkMboxEpoch(prev, set.Mbox); err != nil {
 		return false, err
 	}
-	old, had, err := standbyRow(tx, row.AID)
-	if err != nil {
-		return false, err
-	}
 	if had && !bytes.Equal(old.KEL, row.KEL) {
 		// The stored history is a prefix of the new one: check 3 compared
 		// them outside the lock; again here, in the writing transaction.
@@ -245,9 +406,6 @@ func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys 
 	changed := kelChanged || old.NoticeHour != row.NoticeHour || old.ExpDay != row.ExpDay || old.Witness != row.Witness
 	if had {
 		row.CreatedDay = old.CreatedDay
-	}
-	if !had {
-		defer s.standbyIdx.invalidate()
 	}
 	if changed {
 		if _, err := tx.Exec(`INSERT INTO mailbox_standby(aid, witness, kel, notice_hour, created_day, exp_day)
@@ -270,46 +428,114 @@ func (s *Store) putStandby(row *StandbyRow, kel []identity.SignedEvent, rawKeys 
 			defer s.revoked.forget()
 		}
 	}
-	return kelChanged, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if changed {
+		if had {
+			s.standbyTally.add(old.Witness, -1, -int64(len(old.KEL)))
+		}
+		s.standbyTally.add(row.Witness, 1, int64(len(row.KEL)))
+	}
+	if !had {
+		s.standbyIdx.insert(row.AID)
+	}
+	return kelChanged, nil
 }
 
 // DeleteStandby deletes the standby row of aid with its mailbox, its key
 // set and its revocations, and returns how many queued rows went with it.
 // An AID registered here keeps all of these: its registration owns them.
 func (s *Store) DeleteStandby(aid string) (pending int, existed bool, err error) {
+	n, deleted, err := s.deleteStandbys([]string{aid})
+	if err != nil || len(deleted) == 0 {
+		return 0, false, err
+	}
+	return n, true, nil
+}
+
+// deleteStandbys deletes, in one transaction, the standby rows of aids with
+// their mailboxes, key sets and revocations; of an AID registered here only
+// the row goes. It returns how many queued rows went and the AIDs whose
+// row was deleted. The forwarded rows are reported (publishGoneRows) and
+// the hash index updated after the commit.
+func (s *Store) deleteStandbys(aids []string) (pending int, deleted []string, err error) {
 	s.mu.Lock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		s.mu.Unlock()
-		return 0, false, err
+		return 0, nil, err
 	}
 	defer tx.Rollback()
-	_, existed, err = standbyRow(tx, aid)
-	if err != nil || !existed {
-		s.mu.Unlock()
-		return 0, false, err
-	}
 	var gone goneRows
-	if gone, err = deleteGone(tx, `DELETE FROM relay_message WHERE to_aid=? RETURNING rid, src_hub`, aid); err != nil {
-		s.mu.Unlock()
-		return 0, false, err
+	type tallied struct {
+		witness string
+		bytes   int64
 	}
-	for _, q := range []string{`DELETE FROM agent_keys WHERE aid=?`, `DELETE FROM cap_revocation WHERE owner=?`,
-		`DELETE FROM mailbox_standby WHERE aid=?`} {
-		if _, err := tx.Exec(q, aid); err != nil {
+	var counts []tallied
+	for _, aid := range aids {
+		witness, n, existed, err := deleteStandbyRowTx(tx, aid)
+		if err != nil {
 			s.mu.Unlock()
-			return 0, false, err
+			return 0, nil, err
 		}
+		if !existed {
+			continue
+		}
+		counts = append(counts, tallied{witness, n})
+		registered, err := agentRegisteredTx(tx, aid)
+		if err != nil {
+			s.mu.Unlock()
+			return 0, nil, err
+		}
+		if !registered {
+			g, err := deleteGone(tx, `DELETE FROM relay_message WHERE to_aid=? RETURNING rid, src_hub`, aid)
+			if err != nil {
+				s.mu.Unlock()
+				return 0, nil, err
+			}
+			gone.rids = append(gone.rids, g.rids...)
+			for hub, rids := range g.fed {
+				if gone.fed == nil {
+					gone.fed = map[string][][]byte{}
+				}
+				gone.fed[hub] = append(gone.fed[hub], rids...)
+			}
+			for _, q := range []string{`DELETE FROM agent_keys WHERE aid=?`, `DELETE FROM cap_revocation WHERE owner=?`} {
+				if _, err := tx.Exec(q, aid); err != nil {
+					s.mu.Unlock()
+					return 0, nil, err
+				}
+			}
+		}
+		deleted = append(deleted, aid)
 	}
 	if err := tx.Commit(); err != nil {
 		s.mu.Unlock()
-		return 0, false, err
+		return 0, nil, err
+	}
+	for _, c := range counts {
+		s.standbyTally.add(c.witness, -1, -c.bytes)
 	}
 	s.mu.Unlock()
-	s.standbyIdx.invalidate()
-	s.revoked.forget()
+	for _, aid := range deleted {
+		s.standbyIdx.remove(aid)
+	}
+	if len(deleted) > 0 {
+		s.revoked.forget()
+	}
 	s.publishGoneRows(gone)
-	return len(gone.rids), true, nil
+	return len(gone.rids), deleted, nil
+}
+
+// agentRegisteredTx reports whether aid has a registration, inside tx.
+func agentRegisteredTx(tx *sql.Tx, aid string) (bool, error) {
+	var one int
+	err := tx.QueryRow(`SELECT 1 FROM agent WHERE aid=?`, aid).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // pushStandbyKEL is POST /agents/kel:push for a standby AID (SR-11): the
@@ -328,11 +554,6 @@ func (s *Server) pushStandbyKEL(aid string, kel []identity.SignedEvent) (KELPush
 	if err != nil {
 		return res, err
 	}
-	states, err := identity.Replay(kel)
-	if err != nil {
-		return res, err
-	}
-	tip := states[len(states)-1]
 	st := s.store
 	st.mu.Lock()
 	tx, err := st.db.Begin()
@@ -369,89 +590,94 @@ func (s *Server) pushStandbyKEL(aid string, kel []identity.SignedEvent) (KELPush
 		st.mu.Unlock()
 		return res, err
 	}
-	var gone goneRows
 	if last.Event.Type == identity.Deactivation {
-		if gone, err = deleteGone(tx, `DELETE FROM relay_message WHERE to_aid=? RETURNING rid, src_hub`, aid); err != nil {
-			st.mu.Unlock()
-			return res, err
-		}
-		for _, q := range []string{`DELETE FROM agent_keys WHERE aid=?`, `DELETE FROM cap_revocation WHERE owner=?`,
-			`DELETE FROM mailbox_standby WHERE aid=?`} {
-			if _, err := tx.Exec(q, aid); err != nil {
-				st.mu.Unlock()
-				return res, err
+		tx.Rollback()
+		st.mu.Unlock()
+		// Nobody can sign for the AID any more: the row goes with its
+		// mailbox, as a standby:leave would take it.
+		if _, deleted, err := st.deleteStandbys([]string{aid}); err != nil || len(deleted) == 0 {
+			if err == nil {
+				err = errNoKEL
 			}
+			return res, err
 		}
 		res.Deregistered = true
-	} else {
-		witness := row.Witness
-		if tip.Witness != "" {
-			witness = tip.Witness
-		}
-		if _, err := tx.Exec(`UPDATE mailbox_standby SET kel=?, witness=? WHERE aid=?`, raw, witness, aid); err != nil {
-			st.mu.Unlock()
-			return res, err
-		}
-		if err := kelChangedTx(tx, aid, raw); err != nil {
-			st.mu.Unlock()
-			return res, err
-		}
+		s.standbyChanged(aid)
+		return res, nil
+	}
+	// The witness stays: only a standby registration, with a notice of the
+	// new witness and its roster check, moves the row (review L-6).
+	if _, err := tx.Exec(`UPDATE mailbox_standby SET kel=? WHERE aid=?`, raw, aid); err != nil {
+		st.mu.Unlock()
+		return res, err
+	}
+	if err := kelChangedTx(tx, aid, raw); err != nil {
+		st.mu.Unlock()
+		return res, err
 	}
 	if err := tx.Commit(); err != nil {
 		st.mu.Unlock()
 		return res, err
 	}
+	st.standbyTally.add(row.Witness, 0, int64(len(raw))-int64(len(row.KEL)))
 	st.mu.Unlock()
-	if res.Deregistered {
-		st.standbyIdx.invalidate()
-		st.revoked.forget()
-		st.publishGoneRows(gone)
-	}
 	s.standbyChanged(aid)
 	return res, nil
 }
 
-// expiredStandbys are the standby AIDs whose last day ended before today.
-func (s *Store) expiredStandbys(today int64) ([]string, error) {
-	rows, err := s.db.Query(`SELECT aid FROM mailbox_standby WHERE exp_day < ?`, today)
+// standbyPurgeBatch is how many standby rows the janitor deletes in one
+// transaction (review L-9).
+const standbyPurgeBatch = 256
+
+// purgeableStandbys are the standby AIDs the janitor deletes: those whose
+// last day ended before today, and, when roster is not nil, those whose
+// witness is no longer a hub with the role mailbox in it (review M-1: the
+// identities of a removed member do not keep their rows for 30 days).
+func (s *Store) purgeableStandbys(today int64, roster *fedroster.Roster) ([]string, error) {
+	rows, err := s.db.Query(`SELECT aid, witness, exp_day FROM mailbox_standby`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var aid string
-		if err := rows.Scan(&aid); err != nil {
+		var aid, witness string
+		var exp int64
+		if err := rows.Scan(&aid, &witness, &exp); err != nil {
 			return nil, err
 		}
-		out = append(out, aid)
+		if exp < today || roster != nil && !roster.IsMailboxHub(witness) {
+			out = append(out, aid)
+		}
 	}
 	return out, rows.Err()
 }
 
 // PurgeExpiredStandby deletes every standby row whose last day ended before
-// now, each with its mailbox (DeleteStandby), and tells the push channel.
-// A row of an AID that is registered here meanwhile is dropped without its
-// registration's data.
+// now, and every row whose witness left the usable roster, each with its
+// mailbox, in batches, and tells the push channel. A row of an AID that is
+// registered here meanwhile is dropped without its registration's data.
 func (s *Server) PurgeExpiredStandby(now time.Time) (int, error) {
-	aids, err := s.store.expiredStandbys(utcDay(now))
+	roster, ok := s.usableRoster()
+	if !ok {
+		roster = nil
+	}
+	aids, err := s.store.purgeableStandbys(utcDay(now), roster)
 	if err != nil {
 		return 0, err
 	}
 	n := 0
-	for _, aid := range aids {
-		_, existed, err := s.store.DeleteStandby(aid)
+	for len(aids) > 0 {
+		batch := aids[:min(len(aids), standbyPurgeBatch)]
+		aids = aids[len(batch):]
+		_, deleted, err := s.store.deleteStandbys(batch)
 		if err != nil {
 			return n, err
 		}
-		if !existed {
-			// Registered here: only the row goes.
-			if _, err := s.store.db.Exec(`DELETE FROM mailbox_standby WHERE aid=? AND exp_day < ?`, aid, utcDay(now)); err != nil {
-				return n, err
-			}
+		for _, aid := range deleted {
+			s.standbyChanged(aid)
 		}
-		n++
-		s.standbyChanged(aid)
+		n += len(deleted)
 	}
 	return n, nil
 }
@@ -510,13 +736,24 @@ type StandbyResponse struct {
 type standbyLimits struct {
 	byAddr    *rateLimiter
 	by48      *rateLimiter
+	byAID     *rateLimiter
 	byWitness *rateLimiter
 }
 
 func newStandbyLimits() standbyLimits {
 	return standbyLimits{byAddr: newRateLimiter(StandbyPerMinute/60.0, StandbyBurst),
 		by48:      newRateLimiter(StandbyPer48PerMin/60.0, standbyPer48Burst),
+		byAID:     newRateLimiter(StandbyPerAIDPerMinute/60.0, StandbyAIDBurst),
 		byWitness: newRateLimiter(StandbyPerWitnessPerSecond, standbyWitnessBurst)}
+}
+
+// setClock makes every bucket read now (a test's frozen clock).
+func (l standbyLimits) setClock(now func() time.Time) {
+	for _, r := range []*rateLimiter{l.byAddr, l.by48, l.byAID, l.byWitness} {
+		r.mu.Lock()
+		r.now = now
+		r.mu.Unlock()
+	}
 }
 
 // hStandby serves POST /v4/mailbox/standby, checks 1 to 7 of 3.3.6 in
@@ -527,16 +764,8 @@ func (s *Server) hStandby(w http.ResponseWriter, r *http.Request) {
 		wire3.RefuseNotWire4(w, r)
 		return
 	}
-	addr, net48, _ := clientNets(r)
-	if ok, wait := s.h2.standbyLimits.byAddr.allow(addr); !ok {
-		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: wait})
+	if !s.standbyAddrAllow(w, r) {
 		return
-	}
-	if net48 != "" {
-		if ok, wait := s.h2.standbyLimits.by48.allow(net48); !ok {
-			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: wait})
-			return
-		}
 	}
 	a, err := parseV2Headers(r)
 	if err != nil {
@@ -635,6 +864,12 @@ func (s *Server) hStandby(w http.ResponseWriter, r *http.Request) {
 		wire3.Refuse(w, wire3.ReasonStandbyWitnessNotMember)
 		return
 	}
+	if !roster.IsMailboxHub(s.hubAID) {
+		// This hub keeps standby mailboxes only while the roster names it
+		// a mailbox hub; its record says standby closed (review L-6).
+		wire3.Refuse(w, wire3.ReasonStandbyFull)
+		return
+	}
 	// 4a. A witness notice about the tip, under the KEL this hub pins for
 	// the witness, at most 6 hours old (SR-2).
 	_, env, derr := identity.DecodeNotice(notice)
@@ -654,19 +889,16 @@ func (s *Server) hStandby(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body2, _, _ := identity.DecodeNotice(notice)
-	// 5. Per witness hub 10 registrations a second; per hub 200,000 rows.
-	if ok, wait := s.h2.standbyLimits.byWitness.allow(witness); !ok {
+	// 5. Per AID a few registrations a minute; per witness hub 10 a second
+	// that create a row or move one to it (a repeat does not count, review
+	// M-1); per hub 200,000 rows and per witness its share (putStandby).
+	if ok, wait := s.h2.standbyLimits.byAID.allow(a.AID); !ok {
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: wait})
 		return
 	}
-	if !had {
-		n, err := s.store.StandbyCount()
-		if err != nil {
-			wire3.Internal(w, err)
-			return
-		}
-		if n >= MaxStandbyRows {
-			wire3.Refuse(w, wire3.ReasonStandbyFull)
+	if !had || old.Witness != witness {
+		if ok, wait := s.h2.standbyLimits.byWitness.allow(witness); !ok {
+			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: wait})
 			return
 		}
 	}
@@ -679,8 +911,11 @@ func (s *Server) hStandby(w http.ResponseWriter, r *http.Request) {
 	}
 	row := StandbyRow{AID: a.AID, Witness: witness, KEL: canonKEL, NoticeHour: noticeHour, CreatedDay: utcDay(now),
 		ExpDay: noticeHour/24 + StandbyDays}
-	kelChanged, err := s.store.putStandby(&row, kel, keys, *req.PrevSeq, now)
+	kelChanged, err := s.store.putStandby(&row, kel, keys, *req.PrevSeq, now, standbyWitnessCapOf(roster, s.hubAID))
 	switch {
+	case errors.Is(err, errStandbyFull):
+		wire3.Refuse(w, wire3.ReasonStandbyFull)
+		return
 	case errors.Is(err, ErrKELNotExtended):
 		wire3.Refuse(w, wire3.ReasonKELRollback)
 		return
@@ -702,30 +937,32 @@ type StandbyLeaveResponse struct {
 
 // hStandbyLeave serves POST /v4/mailbox/standby:leave (relayauth
 // standby_leave, body {}): the row goes at once with its queued rows; the
-// node drained first, and pending tells it what was dropped.
+// node drained first, and pending tells it what was dropped. The route
+// shares the client-address buckets of the registration. Until a key of
+// the identity has signed, a request is refused alike whether or not a row
+// exists (refuseNotRegistered; 3.3.5): a repeated leave is answered so too.
 func (s *Server) hStandbyLeave(w http.ResponseWriter, r *http.Request) {
+	if !s.standbyAddrAllow(w, r) {
+		return
+	}
 	a, err := parseV2Headers(r)
 	if err != nil {
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnauthorized, Error: sentence(err)})
 		return
 	}
-	row, ok, err := s.store.Standby(a.AID)
+	body, f := readRawBody(w, r, signedBodyLimit)
+	if f != nil {
+		writeAuthFailure(w, f)
+		return
+	}
+	pre := relayauth.PreimageV2(relayauth.ActionStandbyLeave, a.AID, s.hubAID, a.TS, r.Method, r.URL.RequestURI(), body)
+	_, kel, ok, err := s.standbySigned(a.AID, a.Seq, pre, a.Sig)
 	if err != nil {
 		wire3.Internal(w, err)
 		return
 	}
 	if !ok {
-		wire3.Refuse(w, wire3.ReasonUnknownAID)
-		return
-	}
-	kel, err := seal.ParseKEL(row.KEL)
-	if err != nil {
-		wire3.Internal(w, err)
-		return
-	}
-	body, f := readRawBody(w, r, signedBodyLimit)
-	if f != nil {
-		writeAuthFailure(w, f)
+		refuseNotRegistered(w, a.AID)
 		return
 	}
 	if f := s.verifyV2(r, relayauth.ActionStandbyLeave, body, a, kel); f != nil {
@@ -746,6 +983,76 @@ func (s *Server) hStandbyLeave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, StandbyLeaveResponse{Status: "left", Pending: pending})
 }
 
+// standbyAddrAllow takes a token from the client address's buckets of the
+// standby routes (30 a minute, burst 60, per IPv4 address or IPv6 /64; 120
+// a minute per IPv6 /48) and answers 429 when one is empty.
+func (s *Server) standbyAddrAllow(w http.ResponseWriter, r *http.Request) bool {
+	addr, net48, _ := clientNets(r)
+	if ok, wait := s.h2.standbyLimits.byAddr.allow(addr); !ok {
+		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: wait})
+		return false
+	}
+	if net48 != "" {
+		if ok, wait := s.h2.standbyLimits.by48.allow(net48); !ok {
+			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonRateLimited, RetryAfter: wait})
+			return false
+		}
+	}
+	return true
+}
+
+// refuseNotRegistered is the one answer every request signed as an AID
+// that is not registered here gets until its signature has verified under
+// a standby row's key history: the same status and body whether or not a
+// standby row exists, so that nobody learns without the identity's key
+// which hubs keep a standby mailbox for it (3.3.5; review H-1).
+func refuseNotRegistered(w http.ResponseWriter, aid string) {
+	wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnauthorized,
+		Error: "The signer " + aid + " is not registered here; register first."})
+}
+
+// standbySigned looks up aid's standby row and checks that sig over pre is
+// a signature by a key of the row's key history (plausibleSignature). When
+// there is no row it makes one Ed25519 verification under a fixed key, so
+// that both cases cost the same; it reports false in both. Only a caller
+// that holds a key of the identity gets past it.
+func (s *Server) standbySigned(aid string, seq uint64, pre, sig []byte) (row *StandbyRow, kel []identity.SignedEvent, ok bool, err error) {
+	row, found, err := s.store.Standby(aid)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if found {
+		kel, err = identity.UnmarshalKEL(row.KEL)
+		if err != nil {
+			kel = nil
+		}
+	}
+	if !standbyKeyVerifies(kel, seq, pre, sig) {
+		return nil, nil, false, nil
+	}
+	return row, kel, true, nil
+}
+
+// standbyKeyVerifies is plausibleSignature at one cost for every caller:
+// exactly one Ed25519 verification, under the key kel names at key-state
+// seq or, when there is none (no row, a seq beyond the history, a
+// deactivated state), under equalVerifyKey, which nothing verifies under.
+func standbyKeyVerifies(kel []identity.SignedEvent, seq uint64, pre, sig []byte) bool {
+	var key []byte
+	if seq < uint64(len(kel)) && kel[seq].Event.Type != identity.Deactivation {
+		for _, se := range kel[:seq+1] {
+			if t := se.Event.Type; (t == identity.Inception || t == identity.Rotation) && len(se.Event.Keys) > 0 {
+				key = se.Event.Keys[0]
+			}
+		}
+	}
+	if len(key) != ed25519.PublicKeySize {
+		_ = verifyEd25519(equalVerifyKey, pre, sig)
+		return false
+	}
+	return verifyEd25519(key, pre, sig)
+}
+
 // standbyActions are the signed actions a standby AID may take here
 // (3.3.6 Effects), and whether a stale standby may still take them.
 var standbyActions = map[string]bool{
@@ -756,30 +1063,94 @@ var standbyActions = map[string]bool{
 	relayauth.ActionPeerToken: false,
 }
 
-// standbyAuth is authRegistered's answer for a signer that is not
-// registered here: its standby row's key history when the action is one a
-// standby AID may take, refused standby_notice_stale for keys and
-// peer_token once the row is stale. handled is false when the signer has
-// no standby row or the action is not one of them: the caller refuses as
-// before.
-func (s *Server) standbyAuth(w http.ResponseWriter, aid, action string) (kel []byte, handled, ok bool) {
-	drain, allowed := standbyActions[action]
-	if !allowed {
-		return nil, false, false
+// authStandby is authRegistered for a signer that is not registered here.
+// The body is read and the signature checked under the standby row's key
+// history (standbySigned) before anything depends on the row: a stranger
+// gets refuseNotRegistered whether or not a row exists. Once a key of the
+// identity signed, the checks of verifyV2 answer with their own reasons,
+// then the action must be one a standby AID takes, and keys and peer_token
+// are refused standby_notice_stale for a stale row (3.3.6).
+func (s *Server) authStandby(w http.ResponseWriter, r *http.Request, a v2Auth, action string, limit int64) (authed, bool) {
+	body, f := readRawBody(w, r, limit)
+	if f != nil {
+		writeAuthFailure(w, f)
+		return authed{}, false
 	}
-	row, found, err := s.store.Standby(aid)
+	pre := relayauth.PreimageV2(action, a.AID, s.hubAID, a.TS, r.Method, r.URL.RequestURI(), body)
+	row, kel, ok, err := s.standbySigned(a.AID, a.Seq, pre, a.Sig)
 	if err != nil {
 		wire3.Internal(w, err)
-		return nil, true, false
+		return authed{}, false
 	}
-	if !found {
-		return nil, false, false
+	if !ok {
+		refuseNotRegistered(w, a.AID)
+		return authed{}, false
+	}
+	if f := s.verifyV2(r, action, body, a, kel); f != nil {
+		writeAuthFailure(w, f)
+		return authed{}, false
+	}
+	drain, allowed := standbyActions[action]
+	if !allowed {
+		refuseNotRegistered(w, a.AID)
+		return authed{}, false
 	}
 	if !drain && row.Stale(s.store.now()) {
 		wire3.Refuse(w, wire3.ReasonStandbyNoticeStale)
-		return nil, true, false
+		return authed{}, false
 	}
-	return row.KEL, true, true
+	return authed{AID: a.AID, Body: body, KEL: row.KEL, Standby: true}, true
+}
+
+// verifyStandbySub is verifySub (push.go) for an AID that is not registered
+// here: the signature is checked under the standby row's key history
+// before anything else depends on the row, so a sub without a key of the
+// identity is refused unknown_aid whether or not a row exists (3.3.5).
+// After that the checks of verifySub follow in its order; a stale row is
+// accepted, so that queued mail drains (3.3.6, N-13).
+func (s *Server) verifyStandbySub(f *subFrame, nonce []byte, aid, authority string) (verifiedSub, *subRefusal) {
+	sig, err := relayauth.DecodeSig(*f.Sig)
+	if err != nil {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnknownAID}
+	}
+	a := v2Auth{AID: aid, TS: *f.TS, Seq: *f.Seq, Sig: sig}
+	pre, err := relayauth.PushPreimage(aid, s.hubAID, a.TS, nonce, authority)
+	if err != nil {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
+	}
+	var kelBytes []byte
+	var kel []identity.SignedEvent
+	if s.chans.standby != nil {
+		k, found, err := s.chans.standby(aid)
+		if err != nil {
+			return verifiedSub{}, &subRefusal{reason: wire3.ReasonInternal}
+		}
+		if found {
+			if kel, err = identity.UnmarshalKEL(k); err == nil {
+				kelBytes = k
+			} else {
+				kel = nil
+			}
+		}
+	}
+	if !standbyKeyVerifies(kel, a.Seq, pre, sig) {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnknownAID}
+	}
+	now := time.Now().UnixMilli()
+	if !rc1InWindow(a.TS, now) {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnauthorized}
+	}
+	if af := signatureFailure(relayauth.ActionPush, a, pre, kel); af != nil {
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnauthorized}
+	}
+	if af := s.rc1Check(a, relayauth.ActionPush, now); af != nil {
+		switch af.reason {
+		case wire3.ReasonTSStale, wire3.ReasonReplayed:
+			return verifiedSub{}, &subRefusal{reason: af.reason}
+		}
+		return verifiedSub{}, &subRefusal{reason: wire3.ReasonUnauthorized}
+	}
+	return verifiedSub{kel: kelBytes, standby: true}, nil
 }
 
 // usableRoster is the held roster while it is usable.

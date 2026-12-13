@@ -202,6 +202,9 @@ type Store struct {
 	// standbyIdx is the sorted directory hashes of the standby AIDs
 	// (standbybucket.go).
 	standbyIdx standbyIndex
+	// standbyTally counts the standby rows and their key-history bytes per
+	// witness hub, under mu (standby.go).
+	standbyTally standbyTally
 }
 
 // kelHooks are the callbacks a Store runs after it stored new key events of

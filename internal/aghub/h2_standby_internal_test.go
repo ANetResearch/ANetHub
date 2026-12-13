@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ANetResearch/ANetCore/fedroster"
 	"github.com/ANetResearch/ANetCore/identity"
 	"github.com/ANetResearch/ANetCore/identity/identitytest"
 	"github.com/ANetResearch/ANetCore/relayauth"
@@ -266,6 +268,10 @@ func TestStandbyChecks(t *testing.T) {
 // per-witness bucket (10 a second).
 func TestStandbyRates(t *testing.T) {
 	_, h, s, _ := standbyNet(t)
+	// The buckets read a frozen clock: under -race the requests are slow
+	// enough for a wall-clock bucket to refill between them (review L-8).
+	frozen := time.Now()
+	s.srv.h2.standbyLimits.setClock(func() time.Time { return frozen })
 	ip := standbyIP()
 	var last *httptest.ResponseRecorder
 	for i := 0; i < StandbyBurst+1; i++ {
@@ -369,14 +375,16 @@ func TestStandbyEffects(t *testing.T) {
 		t.Fatalf("poll after leave: %d %s", rec.Code, rec.Body)
 	}
 
-	// A KEL push extends the row's history; a dip deletes the row.
+	// A KEL push extends the row's history; a dip deletes the row. Both
+	// are answered unknown_aid, as a push for an AID without a row is
+	// (3.3.5, review H-1).
 	b := h.witnessedAgent()
 	s.registerStandby(t, h, b)
 	kelBefore, _, _ := s.store.StandbyKEL(b.aid)
 	if err := identitytest.Rotate(b.c, uint64(s.clock().UnixMilli())); err != nil {
 		t.Fatal(err)
 	}
-	if code := s.pushKEL(t, b.c); code != http.StatusOK {
+	if code := s.pushKEL(t, b.c); code != http.StatusNotFound {
 		t.Fatalf("KEL push to a standby: %d", code)
 	}
 	kelAfter, ok, _ := s.store.StandbyKEL(b.aid)
@@ -389,7 +397,7 @@ func TestStandbyEffects(t *testing.T) {
 	if err := identitytest.Deactivate(b.c, uint64(s.clock().Add(time.Second).UnixMilli())); err != nil {
 		t.Fatal(err)
 	}
-	if code := s.pushKEL(t, b.c); code != http.StatusOK {
+	if code := s.pushKEL(t, b.c); code != http.StatusNotFound {
 		t.Fatalf("dip push to a standby: %d", code)
 	}
 	if _, ok, _ := s.store.Standby(b.aid); ok {
@@ -420,7 +428,7 @@ func (nd *rosterNode) pushKEL(t testing.TB, c *identity.Controller) int {
 	req := httptest.NewRequest(http.MethodPost, "http://hub.test"+KELPushPath, bytes.NewReader(body))
 	req.Header.Set(wire3.Header, "3")
 	rec := nd.rootServe(req, standbyIP())
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusOK && reasonOf(rec) != string(wire3.ReasonUnknownAID) {
 		t.Logf("kel:push: %s", rec.Body)
 	}
 	return rec.Code
@@ -520,4 +528,270 @@ func mintKeySetFor(t testing.TB, a *relayAgent, now uint64) ([]byte, seal.EncKey
 		t.Fatal(err)
 	}
 	return raw, kp.Public
+}
+
+// Review H-1 (3.3.5): nobody without a key of the identity learns whether a
+// hub keeps a standby mailbox for an AID, or whether it is stale. Every
+// route a standby AID can use answers a request that is unsigned, signed
+// with zero bytes, or signed by another key exactly alike for an AID with a
+// (stale) standby row and for one without: status and body, the AID aside.
+func TestStandbyExistenceIsNotRevealed(t *testing.T) {
+	_, h, s, _ := standbyNet(t)
+	with := h.witnessedAgent()
+	s.registerStandby(t, h, with)
+	if _, err := s.store.db.Exec(`UPDATE mailbox_standby SET notice_hour = notice_hour - 192 WHERE aid=?`, with.aid); err != nil {
+		t.Fatal(err)
+	}
+	without := h.witnessedAgent()
+	other, err := NewAgentWitnessedBy(h.hubAID, h.clock().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type signing int
+	const (
+		unsigned signing = iota
+		zeroSig
+		otherKey
+	)
+	request := func(aid string, how signing, action, path string, body []byte) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://hub.test"+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(wire3.Header, "4")
+		if how == unsigned {
+			return req
+		}
+		ts := relaySignTS()
+		sig, seq := other.Sign(relayauth.PreimageV2(action, aid, s.hubAID, ts, req.Method, req.URL.RequestURI(), body))
+		if how == zeroSig {
+			sig, seq = make([]byte, 64), 1
+		}
+		req.Header.Set(relayauth.HeaderAID, aid)
+		req.Header.Set(relayauth.HeaderTS, strconv.FormatUint(ts, 10))
+		req.Header.Set(relayauth.HeaderSeq, strconv.FormatUint(seq, 10))
+		req.Header.Set(relayauth.HeaderSig, relayauth.EncodeSig(sig))
+		return req
+	}
+	answer := func(a *relayAgent, req *http.Request) string {
+		rec := s.rootServe(req, standbyIP())
+		return fmt.Sprintf("%d %s", rec.Code, bytes.ReplaceAll(rec.Body.Bytes(), []byte(a.aid), []byte("AID")))
+	}
+	routes := []struct{ action, path string }{
+		{relayauth.ActionPoll, "/relay/poll"},
+		{relayauth.ActionAck, "/relay/ack"},
+		{relayauth.ActionRevoke, "/mailbox/revoke"},
+		{relayauth.ActionKeys, "/agents/{aid}/keys"},
+		{relayauth.ActionStandbyLeave, standbyRouteLeave},
+	}
+	for _, rt := range routes {
+		for _, how := range []signing{unsigned, zeroSig, otherKey} {
+			var got [2]string
+			for i, a := range []*relayAgent{with, without} {
+				path := strings.ReplaceAll(rt.path, "{aid}", a.aid)
+				got[i] = answer(a, request(a.aid, how, rt.action, path, []byte(`{}`)))
+			}
+			if got[0] != got[1] {
+				t.Errorf("%s (signing %d): with a row %q, without %q", rt.path, how, got[0], got[1])
+			}
+		}
+	}
+	// kel:push: a KEL that does not decode, the identity's own current KEL
+	// (equal to the row's), another identity's KEL.
+	for _, kel := range []func(a *relayAgent) string{
+		func(*relayAgent) string { return "AAAA" },
+		func(a *relayAgent) string { return b64u(standbyKELOf(t, a.c)) },
+		func(*relayAgent) string { return b64u(standbyKELOf(t, other)) },
+	} {
+		var got [2]string
+		for i, a := range []*relayAgent{with, without} {
+			body, _ := json.Marshal(KELPushRequest{AID: a.aid, KEL: kel(a)})
+			req := httptest.NewRequest(http.MethodPost, "http://hub.test"+KELPushPath, bytes.NewReader(body))
+			req.Header.Set(wire3.Header, "4")
+			got[i] = answer(a, req)
+		}
+		if got[0] != got[1] {
+			t.Errorf("kel:push: with a row %q, without %q", got[0], got[1])
+		}
+	}
+	// The push channel's sub, verified as the hub verifies it.
+	nonce := bytes.Repeat([]byte{9}, 32)
+	auth := s.name
+	for _, how := range []signing{zeroSig, otherKey} {
+		var got [2]string
+		for i, a := range []*relayAgent{with, without} {
+			ts := relaySignTS()
+			pre, _ := relayauth.PushPreimage(a.aid, s.hubAID, ts, nonce, auth)
+			sig, seq := other.Sign(pre)
+			if how == zeroSig {
+				sig, seq = make([]byte, 64), 1
+			}
+			sigText := relayauth.EncodeSig(sig)
+			aid := a.aid
+			_, ref := s.srv.verifySub(&subFrame{AID: &aid, Seq: &seq, TS: &ts, Authority: &auth, Sig: &sigText}, nonce, nil)
+			if ref == nil {
+				t.Fatal("a sub without the identity's key was accepted")
+			}
+			got[i] = string(ref.reason)
+		}
+		if got[0] != got[1] || got[0] != string(wire3.ReasonUnknownAID) {
+			t.Errorf("sub (signing %d): with a row %q, without %q", how, got[0], got[1])
+		}
+	}
+	// The identity itself still gets the reasons: its stale row refuses
+	// keys standby_notice_stale only after its own signature verified.
+	raw, _ := mintKeySetFor(t, with, uint64(s.clock().UnixMilli()))
+	body, _ := json.Marshal(map[string]any{"keys": b64u(raw), "prev_seq": s.storedKeySeq(with.aid)})
+	rec := s.rootServe(s.signedAt(with.c, relayauth.ActionKeys, http.MethodPost, "/agents/"+with.aid+"/keys", body, 4), standbyIP())
+	if rec.Code != http.StatusForbidden || reasonOf(rec) != "standby_notice_stale" {
+		t.Fatalf("keys of the stale standby, signed by the identity: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Review M-1: a repeated registration of an existing row is charged to the
+// AID's own bucket and not to its witness's, so one identity repeating its
+// request cannot hold up the others of its witness; the rows of one witness
+// are capped (standbyWitnessCap); a witness that leaves the roster takes
+// its identities' rows with it at the janitor's next run; and a hub the
+// roster does not name a mailbox hub keeps no standby (review L-6).
+func TestStandbyWitnessBounds(t *testing.T) {
+	net, h, s, o := standbyNet(t)
+	frozen := time.Now()
+	s.srv.h2.standbyLimits.setClock(func() time.Time { return frozen })
+
+	// One identity repeats its registration: its own bucket refuses it
+	// after StandbyAIDBurst requests; the witness bucket still has room.
+	a := h.witnessedAgent()
+	body := func(x *relayAgent) []byte {
+		return standbyJSON(t, h, x, x.c.KEL(), h.noticeOf(x), s.storedKeySeq(x.aid))
+	}
+	var codes []int
+	for i := 0; i < StandbyAIDBurst+3; i++ {
+		codes = append(codes, s.rootServe(s.standbyReq(a.aid, a.c, body(a), 4), standbyIP()).Code)
+	}
+	for i, c := range codes {
+		want := http.StatusOK
+		if i >= StandbyAIDBurst {
+			want = http.StatusTooManyRequests
+		}
+		if c != want {
+			t.Fatalf("repeated registrations of one AID: %v", codes)
+		}
+	}
+	// The other identities of the witness: one token went to a's row.
+	for i := 0; i < standbyWitnessBurst-1; i++ {
+		x := h.witnessedAgent()
+		if rec := s.rootServe(s.standbyReq(x.aid, x.c, body(x), 4), standbyIP()); rec.Code != http.StatusOK {
+			t.Fatalf("registration %d of another identity of the witness: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+
+	// The row cap of one witness, lowered for the test.
+	frozen = frozen.Add(time.Hour)
+	standbyWitnessCapOf = func(*fedroster.Roster, string) int { return standbyWitnessBurst + 1 }
+	t.Cleanup(func() { standbyWitnessCapOf = standbyWitnessCap })
+	b := h.witnessedAgent()
+	if rec := s.rootServe(s.standbyReq(b.aid, b.c, body(b), 4), standbyIP()); rec.Code != http.StatusOK {
+		t.Fatalf("the last row within the witness cap: %d %s", rec.Code, rec.Body)
+	}
+	c := h.witnessedAgent()
+	rec := s.rootServe(s.standbyReq(c.aid, c.c, body(c), 4), standbyIP())
+	if rec.Code != http.StatusInsufficientStorage || reasonOf(rec) != string(wire3.ReasonStandbyFull) {
+		t.Fatalf("a row past the witness cap: %d %s", rec.Code, rec.Body)
+	}
+	// A repeat of an existing row is not a new row; the identities of
+	// another witness have their own cap.
+	if rec := s.rootServe(s.standbyReq(b.aid, b.c, body(b), 4), standbyIP()); rec.Code != http.StatusOK {
+		t.Fatalf("a repeat at the witness cap: %d %s", rec.Code, rec.Body)
+	}
+	d := o.witnessedAgent()
+	if rec := s.rootServe(s.standbyReq(d.aid, d.c, standbyJSON(t, o, d, d.c.KEL(), o.noticeOf(d), 0), 4), standbyIP()); rec.Code != http.StatusOK {
+		t.Fatalf("an identity of another witness: %d %s", rec.Code, rec.Body)
+	}
+	// The tally matches the table after these changes and a leave.
+	rec = s.rootServe(s.signedAt(b.c, relayauth.ActionStandbyLeave, http.MethodPost, standbyRouteLeave, []byte("{}"), 4), standbyIP())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("leave: %d %s", rec.Code, rec.Body)
+	}
+	s.checkStandbyTally(t)
+
+	// h leaves the roster: the janitor deletes its identities' rows and
+	// keeps o's; a hub missing from the roster keeps no standby.
+	r2 := net.signRoster(2, testFedKey("one"), nil, s, o)
+	s.publish(t, r2)
+	n, err := s.srv.PurgeExpiredStandby(s.clock())
+	if err != nil || n != standbyWitnessBurst { // a and the nine others; b left
+		t.Fatalf("rows deleted after their witness left the roster: %d %v", n, err)
+	}
+	if _, ok, _ := s.store.Standby(a.aid); ok {
+		t.Fatal("a row of a removed witness stayed")
+	}
+	if _, ok, _ := s.store.Standby(d.aid); !ok {
+		t.Fatal("a row of a witness still in the roster went")
+	}
+	s.checkStandbyTally(t)
+	o.publish(t, net.signRoster(3, testFedKey("one"), nil, s))
+	e := s.witnessedAgent()
+	rec = o.rootServe(o.standbyReq(e.aid, e.c, standbyJSON(t, s, e, e.c.KEL(), s.noticeOf(e), 0), 4), standbyIP())
+	if rec.Code != http.StatusInsufficientStorage || reasonOf(rec) != string(wire3.ReasonStandbyFull) {
+		t.Fatalf("a standby at a hub the roster does not name: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// checkStandbyTally fails t unless nd's standby tally equals the table.
+func (nd *rosterNode) checkStandbyTally(t *testing.T) {
+	t.Helper()
+	rows, err := nd.store.db.Query(`SELECT witness, COUNT(*), SUM(length(kel)) FROM mailbox_standby GROUP BY witness`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	want := map[string][2]int64{}
+	for rows.Next() {
+		var w string
+		var n, b int64
+		if err := rows.Scan(&w, &n, &b); err != nil {
+			t.Fatal(err)
+		}
+		want[w] = [2]int64{n, b}
+	}
+	nd.store.mu.Lock()
+	defer nd.store.mu.Unlock()
+	tl := &nd.store.standbyTally
+	if !tl.built {
+		t.Fatal("the standby tally was never built")
+	}
+	got := map[string][2]int64{}
+	for w, n := range tl.rows {
+		got[w] = [2]int64{int64(n), tl.bytes[w]}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("standby tally %v, table %v", got, want)
+	}
+}
+
+func TestStandbyWitnessCap(t *testing.T) {
+	net := newRosterNet(t, 3)
+	a, b, c := net.nodes[0], net.nodes[1], net.nodes[2]
+	r, err := fedroster.ParseRoster(net.signRoster(1, testFedKey("one"), nil, a, b, c).Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := standbyWitnessCap(r, a.hubAID); got != MaxStandbyRows/2 {
+		t.Fatalf("cap with two other mailbox hubs: %d", got)
+	}
+	if got := standbyWitnessCap(nil, a.hubAID); got != MaxStandbyRows {
+		t.Fatalf("cap without a roster: %d", got)
+	}
+	var tl standbyTally
+	tl.built, tl.rows, tl.bytes = true, map[string]int{}, map[string]int64{}
+	tl.add("w", 2, 2*StandbyKELBytesPerRow)
+	if tl.admits("w", 1, true, 2) || !tl.admits("v", 1, true, 2) {
+		t.Fatal("row cap of a witness")
+	}
+	if tl.admits("v", 2*StandbyKELBytesPerRow+1, true, 2) {
+		t.Fatal("byte budget of a witness")
+	}
+	tl.add("w", -2, -2*StandbyKELBytesPerRow)
+	if len(tl.rows) != 0 || tl.totalRows != 0 || tl.totalBytes != 0 {
+		t.Fatalf("tally after removal: %+v", tl)
+	}
 }

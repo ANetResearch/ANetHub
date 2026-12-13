@@ -602,21 +602,11 @@ func (s *Server) authRegistered(w http.ResponseWriter, r *http.Request, action s
 		wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnauthorized, Error: sentence(err)})
 		return authed{}, false
 	}
-	standby := false
 	kelBytes, err := s.store.AgentKEL(a.AID)
 	if err != nil {
-		// A standby AID takes poll, ack, keys, revoke and peer_token
-		// against its standby row's key history (3.3.6).
-		sk, handled, ok := s.standbyAuth(w, a.AID, action)
-		if handled && !ok {
-			return authed{}, false
-		}
-		if !handled {
-			wire3.Write(w, wire3.Refusal{Reason: wire3.ReasonUnauthorized,
-				Error: "The signer " + a.AID + " is not registered here; register first."})
-			return authed{}, false
-		}
-		kelBytes, standby = sk, true
+		// Not registered here: a standby AID, or nobody, answered alike
+		// until the signature verifies (standby.go authStandby; 3.3.5).
+		return s.authStandby(w, r, a, action, limit)
 	}
 	kel, err := identity.UnmarshalKEL(kelBytes)
 	if err != nil {
@@ -631,10 +621,6 @@ func (s *Server) authRegistered(w http.ResponseWriter, r *http.Request, action s
 	if f := s.verifyV2(r, action, body, a, kel); f != nil {
 		writeAuthFailure(w, f)
 		return authed{}, false
-	}
-	if standby {
-		// No registration: nothing to release, no trial credit.
-		return authed{AID: a.AID, Body: body, KEL: kelBytes, Standby: true}, true
 	}
 	// Signed under the tip of the stored key history (H-3): after a
 	// restore, that is what releases the AID once its wait is over (KEL

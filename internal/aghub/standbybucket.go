@@ -54,17 +54,13 @@ type StandbyBucketResponse struct {
 	Next    string               `json:"next,omitempty"`
 }
 
-// standbyIndexMaxAge bounds how long the in-memory index of standby hashes
-// is used without being rebuilt; every new or deleted row marks it stale
-// at once.
-const standbyIndexMaxAge = 10 * time.Minute
-
 // standbyIndex is the directory hashes of the standby AIDs, sorted, built
-// from mailbox_standby (whose schema has no hash column).
+// from mailbox_standby (whose schema has no hash column) at its first use
+// and then kept by inserting and removing single hashes (review L-1). A
+// slice once handed out is never changed: an update makes a new one.
 type standbyIndex struct {
 	mu    sync.Mutex
-	dirty bool
-	at    time.Time
+	built bool
 	items []standbyHash
 }
 
@@ -73,23 +69,57 @@ type standbyHash struct {
 	aid string
 }
 
-func (x *standbyIndex) invalidate() {
+func compareStandbyHash(e standbyHash, t []byte) int { return bytes.Compare(e.h, t) }
+
+// insert adds aid's hash, when the index is built and does not hold it.
+func (x *standbyIndex) insert(aid string) {
+	h, err := dirbox.Hash(aid)
+	if err != nil {
+		return
+	}
 	x.mu.Lock()
-	x.dirty = true
-	x.mu.Unlock()
+	defer x.mu.Unlock()
+	if !x.built {
+		return
+	}
+	i, found := slices.BinarySearchFunc(x.items, h, compareStandbyHash)
+	if found {
+		return
+	}
+	next := make([]standbyHash, 0, len(x.items)+1)
+	next = append(append(append(next, x.items[:i]...), standbyHash{h: h, aid: aid}), x.items[i:]...)
+	x.items = next
 }
 
-// standbyHashes is the sorted index, rebuilt when stale.
+// remove drops aid's hash, when the index is built and holds it.
+func (x *standbyIndex) remove(aid string) {
+	h, err := dirbox.Hash(aid)
+	if err != nil {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.built {
+		return
+	}
+	i, found := slices.BinarySearchFunc(x.items, h, compareStandbyHash)
+	if !found {
+		return
+	}
+	next := make([]standbyHash, 0, len(x.items)-1)
+	x.items = append(append(next, x.items[:i]...), x.items[i+1:]...)
+}
+
+// standbyHashes is the sorted index, built at the first call. A row of an
+// AID registered here meanwhile stays in it; StandbyBucket skips it.
 func (s *Store) standbyHashes() ([]standbyHash, error) {
 	x := &s.standbyIdx
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	now := time.Now()
-	if !x.dirty && !x.at.IsZero() && now.Sub(x.at) < standbyIndexMaxAge {
+	if x.built {
 		return x.items, nil
 	}
-	rows, err := s.db.Query(`SELECT aid FROM mailbox_standby
-	    WHERE NOT EXISTS (SELECT 1 FROM agent WHERE agent.aid = mailbox_standby.aid)`)
+	rows, err := s.db.Query(`SELECT aid FROM mailbox_standby`)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +140,7 @@ func (s *Store) standbyHashes() ([]standbyHash, error) {
 		return nil, err
 	}
 	slices.SortFunc(items, func(a, b standbyHash) int { return bytes.Compare(a.h, b.h) })
-	x.items, x.at, x.dirty = items, now, false
+	x.items, x.built = items, true
 	return items, nil
 }
 
@@ -125,7 +155,7 @@ func (s *Store) StandbyBucket(prefix []byte, bits int, after []byte) (entries []
 		return nil, nil, err
 	}
 	lo, hi := bucketRange(prefix, bits)
-	i, _ := slices.BinarySearchFunc(items, lo, func(e standbyHash, t []byte) int { return bytes.Compare(e.h, t) })
+	i, _ := slices.BinarySearchFunc(items, lo, compareStandbyHash)
 	entries = []StandbyBucketEntry{}
 	size := dirBucketAnswerOverhead
 	for ; i < len(items) && bytes.Compare(items[i].h, hi) <= 0; i++ {
