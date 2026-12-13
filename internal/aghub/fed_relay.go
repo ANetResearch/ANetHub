@@ -224,7 +224,14 @@ func (s *Server) capPrecheckRemote(w http.ResponseWriter, r *http.Request, a *se
 	if s.fedState.negative(negKey{home, body.Owner, string(body.CapID)}, nowMS) {
 		return refuse(true)
 	}
-	if body.Epoch != mbox.Epoch || len(mbox.Pub) != ed25519.PublicKeySize {
+	if len(mbox.Pub) != ed25519.PublicKeySize {
+		return refuse(true)
+	}
+	if body.Epoch != mbox.Epoch {
+		// The key held may be one a peer served from an older key set or
+		// a retired signing key: the owner's resolution is made again at
+		// its next use, within the refresh bounds (review M-2).
+		s.fedState.markStale(body.Owner, now)
 		return refuse(true)
 	}
 	if !verifyEd25519(mbox.Pub, c.Body, c.Sig) {
