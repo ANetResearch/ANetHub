@@ -35,8 +35,26 @@ relay URL that the roster states for this hub. It serves:
 | `/v4/push`, `/v4/watch` | The push and watch channels (docs/PUSH.md) |
 | anything else | 404 `not_found` in the wire-3 error body |
 
-TLS 1.2 or later is required, and only HTTP/1.1 is negotiated (WebSocket upgrades are HTTP/1.1). Request
-headers must arrive within 10 seconds.
+TLS 1.2 or later is required, and only HTTP/1.1 is negotiated (WebSocket upgrades are HTTP/1.1). The TLS
+handshake and the request headers must complete within 10 seconds, headers are limited to 64 KiB, and a
+keep-alive connection that sends no further request is closed after 30 seconds.
+
+### Connection bounds
+
+The edge listener is not behind nginx, so it bounds by itself what one host can hold open. A connection
+past a bound is closed at once, before the TLS handshake.
+
+| Bound | Value | Counts |
+|---|---|---|
+| Total | the process's descriptor limit less 8,192 | every connection of the listener, established or not |
+| Per source address | 32 | connections that are not established WebSockets |
+| Per IPv4 /24 or IPv6 /48 | 256 | the same |
+
+A connection leaves the per-address and per-network counts when it is upgraded to a relay, push or watch
+session; established sessions are bounded by `--relay-max-clients` and the channel budgets (docs/PUSH.md).
+The reserve of 8,192 descriptors is left to the API listener, the database, federation and QAD, so that the
+edge cannot exhaust the descriptors the rest of the hub needs. The unit sets `LimitNOFILE=262144`, above the
+budgets held at once (50,000 push, 100,000 watch, 20,000 relay clients) and the reserve.
 
 ### Certificate
 
@@ -46,8 +64,10 @@ The listener and QAD present the hub's Let's Encrypt certificate, read from `--e
 `systemctl reload anet-hub`, which sends SIGHUP to the hub's main process (`ExecReload`). The hub reads
 the files again on every SIGHUP and every 12 hours. A handshake after a reload presents the new
 certificate; connections already established keep theirs and are not interrupted. When the files do not
-form a valid pair, the certificate in use is kept, the failure is logged once and counted
-(`edge_cert_reload_failures`). SIGHUP never stops the hub, with or without an edge listener.
+form a valid pair, or the new certificate has already expired, the certificate in use is kept, the failure
+is logged once and counted (`edge_cert_reload_failures`). SIGHUP never stops the hub, with or without an
+edge listener: it is caught from the start of the process, and a SIGHUP received while the hub is still
+starting is acted on once the certificate is loaded.
 
 ### Logging
 
@@ -62,11 +82,20 @@ The relay server is go-iroh's (ANet fork, patches F1 and F8). The hub configures
 - **Protocol v3 only.** A client signs the server's challenge bound to the hub's canonical relay URL
   (`--relay-url`). A signature made for another relay's URL, or an older protocol version, is refused.
 - **Access decision.** After the handshake has proved the endpoint key, the relay asks the hub whether
-  the endpoint is admitted (`aghub.Server.PeerAdmitted`, decided in memory). A refused client receives
-  the relay's generic denial.
-- **Ending sessions.** When the decision for an endpoint turns from admitted to refused (a ban, the
-  withdrawal of its last row, the expiry of its last row, a complete set or roster change that removes
-  its last propagated row), the hub ends its live relay session at once (`Server.Disconnect`).
+  the endpoint is admitted and until when (`aghub.Server.PeerAdmittedUntil`, decided in memory: the
+  latest `exp` of the endpoint's rows, when no ban is active). A refused client receives the relay's
+  generic denial.
+- **Expiry at each frame.** The relay enforces the end of the admission at the time of each frame (fork
+  `relayserver.WithAccessExpiry`): once it has passed, the next datagram the endpoint sends or that is
+  addressed to it, or its next ping, makes the relay ask again; a refusal drops the frame and ends the
+  session (`relay_expired`). An admission extended in the meantime continues without a reconnect. An
+  endpoint whose admission has ended therefore neither sends nor receives another datagram, whether or
+  not the sweep (every 30 seconds) has reached it.
+- **Ending sessions.** Every removal (a ban, a withdrawal, an origin's withdrawal, a complete set or a
+  roster change that removes a propagated row, the expiry of a row) ends the endpoint's live relay
+  session at once (`Server.Disconnect`) when no row admits it afterwards, whatever the table held before.
+  A replacement of the token master secret removes no row: admissions already made stay until their
+  `exp` (4.3.2).
 - **Traffic controls** (F8, SR-15), below.
 
 ### Traffic controls
@@ -183,8 +212,10 @@ the two checks above:
    nonce`, verifies (403 `pop_invalid`);
 7. the token output verifies under the week's key (403 `token_invalid`);
 8. the endpoint is not banned here (403 `endpoint_banned`);
-9. in one transaction the token is recorded as spent with the endpoint, and the local row is written
-   with `exp` = now + 7 days rounded up to the full hour (an existing later `exp` is kept).
+9. in one transaction the ban table is read again (403 `endpoint_banned` for a ban another process wrote
+   and this one has not read yet, with nothing written), the token is recorded as spent with the
+   endpoint, and the local row is written with `exp` = now + 7 days rounded up to the full hour (an
+   existing later `exp` is kept).
 
 ### `POST /v4/peer/withdraw`
 
@@ -192,15 +223,20 @@ Body `{"endpoint", "ts", "pop"}`; answer `{"admitted": false}`. `ts` must be wit
 hub's clock and not earlier than the start of the hub process (401 `ts_stale`); `pop` signs
 `"anet-peer-withdraw/1" 0x00 hubAID 0x00 ts 0x00 endpoint` (403 `pop_invalid`). A withdrawal proof is
 taken once: the hub remembers each for twice the window, and a repeat is refused (401 `ts_stale`). The
-process-start rule covers the proofs received before a restart. The local row is deleted, the relay
-session ends unless a propagated row still admits the endpoint, and the withdrawal is propagated.
+process-start rule covers the proofs received before a restart. The proof of a withdrawal of an endpoint
+that has no row is remembered only while the cache (200,000 proofs) is less than half full, so that
+withdrawals of self-made keys cannot fill it; when the cache is full, a withdrawal of an endpoint with a
+row is refused 429 `rate_limited`. The local row is deleted, the relay session ends unless a propagated
+row still admits the endpoint, and the withdrawal is propagated.
 
 ## Propagation between hubs
 
 A hub sends its local rows to every roster hub that runs a relay (package H2's roster; until it is wired,
 the peers of `federation.json`), with `POST /fed/v4/peer-admit` signed with relayauth action
 `fed_peer_admit`. Body `{"items": [{"endpoint": b64url, "exp": uint}], "full": {"id": b64url, "last":
-bool}}` with 1 to 1,000 items; answer `{"stored": uint}`.
+bool}}` with 1 to 1,000 items, each endpoint at most once; answer `{"stored": uint}`. Each peer may send
+200 requests at once and 20 per second after that (429 `rate_limited` with `Retry-After` beyond); a
+complete set of 100,000 rows is 100 requests.
 
 - Changes are batched for 500 ms and sent as deltas. An item with `exp` 0 withdraws the sender's row of
   that endpoint; it never touches a local row or another hub's row.
@@ -213,8 +249,9 @@ bool}}` with 1 to 1,000 items; answer `{"stored": uint}`.
   backoff (1 s, doubling, at most 60 s, with jitter), until the peer accepts it or leaves the roster. A
   later row change of the same endpoint, or a complete set, settles it.
 - The receiver rounds each `exp` up to the full hour, caps it at now + 7 days rounded up, treats an `exp`
-  at or before now as a withdrawal, and holds at most 100,000 active rows per source hub (429
-  `source_rate` beyond).
+  at or before now as a withdrawal, and holds at most 100,000 rows per source hub (429 `source_rate`
+  beyond). The rows are counted as they are written, without a scan; rows expired since the last sweep
+  (at most 30 seconds) still count.
 - The rows and queues of a hub that leaves the roster are deleted, and the relay sessions only its rows
   admitted are ended.
 
@@ -230,8 +267,9 @@ batch delay plus one request; `TestRelayAdmissionReachesAnotherHubsRelay`).
 | `anet-hub peer reports [--json]` | Lists the active advisory reports of other hubs |
 | `anet-hub peer ban-issuance <AID> [--for 30d]` | The AID obtains no tokens here |
 
-`--for` takes days (`30d`) or a duration (`12h`), at most a year; the default is 30 days. The commands run
-beside a running hub. The hub reads a ban within 2 seconds: it ends the endpoint's relay session,
+`--for` takes days (`30d`) or a duration (`12h`), at most a year; the default is 30 days. An endpoint ID
+that begins with `-` is read as the endpoint, not as a flag; `--` before it is also accepted. The
+commands run beside a running hub. The hub reads a ban within 2 seconds: it ends the endpoint's relay session,
 propagates the withdrawal of the local row, and reports the ban to every hub from which it holds a
 propagated row of the endpoint (`POST /fed/v4/peer-ban`, `{"items": [{"endpoint", "until"}]}`). A ban acts
 at this hub's relay only.
@@ -271,16 +309,19 @@ The hub logs one line of relay counters every hour; `aghub.Server.AdmissionCount
 |---|---|
 | `relay_clients` | Connected relay clients |
 | `relay_accepted`, `relay_denied`, `relay_refused_full` | Handshakes admitted, refused by the access decision, refused at `--relay-max-clients` |
-| `relay_disconnected` | Sessions ended by the hub (ban, withdrawal, expiry) |
+| `relay_disconnected`, `relay_expired` | Sessions ended by the hub (ban, withdrawal, expiry); sessions ended by the relay at the first frame after their admission ended |
 | `relay_datagrams`, `relay_dropped` | Datagrams forwarded; dropped (destination gone or its queue full) |
 | `relay_unsolicited_dropped`, `relay_inbound_dropped` | Datagrams dropped by the unsolicited limit and by the inbound cap |
 | `qad_reports`, `qad_refused`, `qad_retries`, `qad_evicted`, `qad_conns` | QAD connections reported, refused, Retry packets sent, connections replaced, open connections |
 | `edge_cert_reloads`, `edge_cert_reload_failures` | Certificate reloads and failed reloads |
+| `edge_conns`, `edge_conns_pending` | Open connections of the edge listener; those not established WebSockets |
+| `edge_refused_total`, `edge_refused_pending` | Connections closed at the total; at the per-address or per-network bound |
 | `peer_tokens_issued`, `peer_tokens_refused` | Tokens issued; issuance requests refused |
 | `peer_admissions`, `peer_withdrawals` | Redemptions and withdrawals |
-| `peer_refused_<reason>` | Refusals of the admission routes, by reason |
+| `peer_admit_refused_<reason>` | Refusals of the admission routes, by reason |
 | `peer_fed_rows_stored`, `peer_fed_rows_dropped_by_set` | Propagated items stored; rows deleted by complete sets |
-| `peer_ban_reports`, `peer_bans_applied`, `peer_admissions_expired`, `peer_relay_disconnects` | Reports stored, bans applied, admissions expired, sessions ended |
+| `peer_ban_reports`, `peer_bans_applied`, `peer_admissions_expired`, `relay_disconnected_by_hub` | Reports stored, bans applied, admissions expired, sessions that existed and were ended |
+| `peer_admitted_endpoints`, `peer_bans_active` | Endpoints with an admission row in memory; active bans |
 
 ## Stored data
 
@@ -295,11 +336,24 @@ The hub logs one line of relay counters every hour; `aghub.Server.AdmissionCount
 | `peer_admit_outq` | peer hub, endpoint | until the peer accepts the withdrawal |
 | `peer_token_ban` | AID, `until` | until `until` |
 
-No admission table holds an AID, and nothing links a token's issuance to its redemption. The tables are
-part of schema 4 (`internal/aghub/schema4.go`). The weekly backup of `deploy/hub-db-roll.sh` keeps every
-one of them, in particular the spent tokens, and copies `peer-token.key` beside it as
-`peer-token-backup-<date>.key` (mode 0600), pruned with its backup. `anet-hub restore` leaves the hub's
-own `peer-token.key` in place.
+No admission table holds an AID, and nothing links a token's issuance to its redemption. `peer_admit`,
+`peer_token_issued` and `peer_token_spent` are `WITHOUT ROWID` tables: their rows are stored by key (the
+endpoint, the AID, the random nonce), so a copy of the database keeps neither the order in which agents
+drew tokens nor the order of redemptions. The tables are part of schema 4 (`internal/aghub/schema4.go`).
+
+The weekly backup of `deploy/hub-db-roll.sh` keeps every one of them, in particular the spent tokens, and
+copies `peer-token.key` beside it as `peer-token-backup-<date>.key` (mode 0600, the same date as the
+backup), pruned with its backup. `anet-hub restore` leaves the hub's own `peer-token.key` in place. A
+restore rolls the spent and issued tokens back to the backup: tokens spent after it can be spent again,
+and quotas reopen, for at most the two weeks of keys a hub accepts.
+
+The copy of the master secret does not weaken the unlinkability of tokens (the blinding hides the link
+from the key holder as well), but it allows tokens to be made for every future week. A copy of the backup
+directory taken off the host must therefore be handled as a secret. When a copy may have been exposed,
+replace the master secret: stop the hub, remove `peer-token.key` (and its copies), start the hub, which
+makes a new one. The hub then publishes no key, and issues and verifies no token, for the weeks whose
+published key the new secret does not derive, and lists the next free week at once (4.3.2); admissions
+already made stay until their `exp`.
 
 ## Deployment
 
@@ -320,8 +374,8 @@ capability.
 
 | Interface | Used by |
 |---|---|
-| `aghub.Server.PeerAdmitted(endpoint)` | The relay's access decision (`internal/edge`) |
-| `aghub.Server.SetRelayDisconnect(f)` | The edge listener: ends live sessions |
+| `aghub.Server.PeerAdmittedUntil(endpoint)` | The relay's access decision with its end (`internal/edge`); `PeerAdmitted` without the end |
+| `aghub.Server.SetRelayDisconnect(f)` | The edge listener: ends live sessions; `f` reports whether one existed |
 | `aghub.Server.TokenKeys(now)` | The `tokens` member of the hub record (package H2) |
 | `aghub.Server.SetRelayList(f)` | `GET /v4/relays` from the roster (package H2) |
 | `aghub.LoadPeerTokenMaster`, `aghub.Server.SetPeerTokenMaster` | Start-up |
