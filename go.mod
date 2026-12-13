@@ -47,4 +47,4 @@ require (
 
 // go-iroh is the ANet fork (connectivity v2, 4.1.1), published as
 // github.com/ANetResearch/go-iroh under the module path of upstream.
-replace github.com/tmc/go-iroh => github.com/ANetResearch/go-iroh v0.6.1-anet.1
+replace github.com/tmc/go-iroh => github.com/ANetResearch/go-iroh v0.6.1-anet.2
