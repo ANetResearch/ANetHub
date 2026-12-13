@@ -45,8 +45,6 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 )
 
-// REMOVE BEFORE RELEASE (work package H3): go-iroh comes from a local,
-// unpushed worktree of the fork's anet branch (0628fe2) plus the H3 QAD fix
-// (branch wp/h3-qad, 7a58740) until github.com/ANetResearch/go-iroh exists;
-// the release requires the fork's v0.6.1-anet.N tag instead (4.1.1).
-replace github.com/tmc/go-iroh => ../go-iroh-h3
+// go-iroh is the ANet fork (connectivity v2, 4.1.1), published as
+// github.com/ANetResearch/go-iroh under the module path of upstream.
+replace github.com/tmc/go-iroh => github.com/ANetResearch/go-iroh v0.6.1-anet.1

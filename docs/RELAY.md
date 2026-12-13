@@ -175,7 +175,7 @@ peers and receives the address and port the hub observes. The service bounds its
 host and per IPv4 /24 or IPv6 /48 (fork package `qad`). At a bound, an attempt whose address is proven (a
 Retry token or a completed handshake) replaces the oldest connection that has received its report, within
 the same host or network for the host and network bounds; an unproven attempt never replaces one (fixes of
-the G2 review items R-1 and R-2, fork branch `wp/h3-qad`).
+the G2 review items R-1 and R-2, in the fork's `v0.6.1-anet.1`).
 
 ## Relay admission tokens
 
