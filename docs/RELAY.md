@@ -51,13 +51,18 @@ past a bound is closed at once, before the TLS handshake.
 | Per IPv4 /24 or IPv6 /48 | 256 | the same |
 | Unauthenticated relay connections per source address | 8 (further upgrades receive 503) | `/relay` connections upgraded but not yet authenticated |
 | Unauthenticated relay connections per IPv4 /24 or IPv6 /48 | 32 | the same |
+| Unauthenticated relay connections in all | 192 (of the relay's 256), shared between IPv4 /16s and IPv6 /32s | the same |
 
 A push or watch connection leaves the per-address and per-network counts when it is upgraded; established
 sessions are bounded by `--relay-max-clients` and the channel budgets (docs/PUSH.md). A `/relay`
 connection is upgraded before the relay authenticates it, and until then it holds one of the relay's 256
 unauthenticated places; it therefore stays in those counts, and in the smaller unauthenticated share, until
 the relay's access decision has run, and it is closed when it has not authenticated within 10 seconds. One
-address can hold at most 8 of the 256 places, and one network 32.
+address can hold at most 8 of the 256 places, and one network 32. When the edge holds 192, a new
+unauthenticated relay connection from a block (IPv4 /16, IPv6 /32) with fewer of them takes the place of the
+oldest connection of the block with the most, which is closed (`edge_relay_auth_evicted`); one from a block
+already among the most represented receives 503. A few networks can therefore delay the clients of other
+networks by a handshake, but not shut them out.
 
 Two residuals are accepted. The bounds refuse rather than evict: one party behind a shared IPv4 address
 (carrier NAT, an office) that keeps 32 connections each making a request every 30 seconds, or eight
@@ -344,7 +349,7 @@ The hub logs one line of relay counters every hour; `aghub.Server.AdmissionCount
 | `edge_cert_reloads`, `edge_cert_reload_failures` | Certificate reloads and failed reloads |
 | `edge_conns`, `edge_conns_pending` | Open connections of the edge listener; those not established WebSockets |
 | `edge_refused_total`, `edge_refused_pending` | Connections closed at the total; at the per-address or per-network bound |
-| `edge_relay_unauthenticated`, `edge_refused_relay_auth`, `edge_relay_auth_timeouts` | Upgraded relay connections not yet authenticated; upgrades refused at their share (503); closed for not authenticating within 10 seconds |
+| `edge_relay_unauthenticated`, `edge_refused_relay_auth`, `edge_relay_auth_timeouts`, `edge_relay_auth_evicted` | Upgraded relay connections not yet authenticated; upgrades refused at their share (503); closed for not authenticating within 10 seconds; closed to give their place to a less represented block |
 | `peer_tokens_issued`, `peer_tokens_refused` | Tokens issued; issuance requests refused |
 | `peer_admissions`, `peer_withdrawals` | Redemptions and withdrawals |
 | `peer_admit_refused_<reason>` | Refusals of the admission routes, by reason |

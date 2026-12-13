@@ -131,6 +131,9 @@ type Config struct {
 	// not authenticated is closed (tests).
 	RelayAuthPerAddr, RelayAuthPerNet int
 	RelayAuthTimeout                  time.Duration
+	// RelayAuthTotal bounds the unauthenticated relay connections in all,
+	// shared between IPv4 /16s and IPv6 /32s (zero: DefaultRelayAuthTotal).
+	RelayAuthTotal int
 }
 
 // Edge is a running edge listener.
@@ -196,6 +199,9 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.RelayAuthTimeout <= 0 {
 		cfg.RelayAuthTimeout = relayAuthTimeout
 	}
+	if cfg.RelayAuthTotal <= 0 {
+		cfg.RelayAuthTotal = DefaultRelayAuthTotal
+	}
 	access := relayserver.WithAccessControl(func(ctx context.Context, id key.EndpointID) error {
 		authDecided(ctx)
 		b := id.Bytes()
@@ -227,7 +233,7 @@ func New(cfg Config) (*Edge, error) {
 	}
 	e := &Edge{
 		cfg: cfg, relay: relayserver.NewWithOptions(opts...), done: make(chan struct{}),
-		conns: newConnLimiter(cfg.MaxConns, cfg.MaxPendingPerAddr, cfg.MaxPendingPerNet, cfg.RelayAuthPerAddr, cfg.RelayAuthPerNet),
+		conns: newConnLimiter(cfg.MaxConns, cfg.MaxPendingPerAddr, cfg.MaxPendingPerNet, cfg.RelayAuthPerAddr, cfg.RelayAuthPerNet, cfg.RelayAuthTotal),
 	}
 	if err := e.relay.SetRelayURLs(u); err != nil {
 		return nil, fmt.Errorf("edge: --relay-url: %w", err)
@@ -386,6 +392,7 @@ func (e *Edge) Counters() map[string]int64 {
 		"edge_relay_unauthenticated": int64(e.conns.relayAuthCount()),
 		"edge_refused_relay_auth":    e.conns.refusedRelayAuth.Load(),
 		"edge_relay_auth_timeouts":   e.conns.relayAuthTimeouts.Load(),
+		"edge_relay_auth_evicted":    e.conns.relayAuthEvicted.Load(),
 		"edge_cert_reloads":          e.cfg.Certs.reloads.Load(),
 		"edge_cert_reload_failures":  e.cfg.Certs.failed.Load(),
 	}

@@ -226,3 +226,72 @@ func TestEdgeBoundsUnauthenticatedRelayConnections(t *testing.T) {
 	waitCounter(t, te, "edge_relay_unauthenticated", 0)
 	waitCounter(t, te, "edge_conns_pending", 0)
 }
+
+// Final check F-2: the unauthenticated relay places are shared between
+// blocks (IPv4 /16, IPv6 /32). When the edge holds its total, a connection
+// from a block with fewer takes the place of the oldest connection of the
+// block with the most, and one from a block already among the most
+// represented is refused, so a few networks cannot shut the others out.
+func TestEdgeSharesUnauthenticatedRelayPlacesBetweenBlocks(t *testing.T) {
+	te := newTestEdge(t, func(c *edge.Config) {
+		c.RelayAuthTotal, c.RelayAuthTimeout = 4, 10*time.Second
+		c.IdleTimeout = 700 * time.Millisecond // the keep-alive connections of refused upgrades
+	})
+	ctx := testCtx(t, 30*time.Second)
+	stall := func(local string) (*edgetest.Client, error) {
+		c, err := edgetest.DialUnauthenticated(ctx, te.url, edgetest.Options{TLS: te.tlsConfig(), LocalAddr: local})
+		if err == nil {
+			t.Cleanup(c.Close)
+		}
+		return c, err
+	}
+	mustStall := func(local string) *edgetest.Client {
+		t.Helper()
+		c, err := stall(local)
+		if err != nil {
+			t.Fatalf("an unauthenticated relay connection from %s: %v", local, err)
+		}
+		return c
+	}
+	ended := func(c *edgetest.Client) bool {
+		select {
+		case <-c.Ended():
+			return true
+		case <-time.After(2 * time.Second):
+			return false
+		}
+	}
+	// One block takes every place while no other asks.
+	var first []*edgetest.Client
+	for _, local := range []string{"127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4"} {
+		first = append(first, mustStall(local))
+	}
+	if _, err := stall("127.0.0.5"); err == nil {
+		t.Fatal("a fifth connection of the full block was upgraded")
+	}
+	// Each other block takes the place of the full block's oldest.
+	for i, local := range []string{"127.1.0.1", "127.2.0.1", "127.3.0.1"} {
+		mustStall(local)
+		if !ended(first[i]) {
+			t.Fatalf("the oldest connection of the most represented block (%d) was not closed", i)
+		}
+	}
+	// Every block now holds one place: a fifth block waits.
+	if _, err := stall("127.4.0.1"); err == nil {
+		t.Fatal("a connection was upgraded although every block holds one place")
+	}
+	got := te.e.Counters()
+	if got["edge_relay_auth_evicted"] != 3 || got["edge_relay_unauthenticated"] != 4 || got["edge_refused_relay_auth"] != 2 {
+		t.Fatalf("counters %v", got)
+	}
+	// A place given back goes to the next client, which authenticates.
+	first[3].Close()
+	waitCounter(t, te, "edge_relay_unauthenticated", 3)
+	k := newKey(t)
+	te.admit(k.Public().(ed25519.PublicKey), true)
+	c, err := te.dial(ctx, k, edgetest.Options{LocalAddr: "127.5.0.1"})
+	if err != nil {
+		t.Fatalf("a client after a place was given back: %v", err)
+	}
+	c.Close()
+}

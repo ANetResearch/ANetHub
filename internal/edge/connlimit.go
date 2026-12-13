@@ -34,6 +34,14 @@ import (
 // a smaller share of unauthenticated relay connections per address and per
 // network, and it is closed when it has not authenticated within
 // relayAuthTimeout.
+//
+// The relay's 256 unauthenticated places are shared fairly between
+// networks (final check F-2): the edge holds at most
+// DefaultRelayAuthTotal unauthenticated relay connections, and when it holds
+// that many, a new one from a block (IPv4 /16, IPv6 /32) with fewer of them
+// takes the place of the oldest connection of the block with the most; one
+// from a block already among the most represented is refused. A few
+// networks can thus delay, but not shut out, the clients of other networks.
 const (
 	// DefaultMaxPendingPerAddr is the connections one source address may
 	// hold that are not established WebSockets.
@@ -50,6 +58,10 @@ const (
 	// /24 or IPv6 /48 may hold: a share of the relay's 256.
 	DefaultRelayAuthPerAddr = 8
 	DefaultRelayAuthPerNet  = 32
+	// DefaultRelayAuthTotal is the unauthenticated relay connections the
+	// edge holds at once, below the relay's 256 so that the edge's sharing
+	// decides, not the relay's refusal.
+	DefaultRelayAuthTotal = 192
 	// relayAuthTimeout is how long an upgraded relay connection may take to
 	// authenticate; a client completes the handshake in one round trip.
 	relayAuthTimeout = 10 * time.Second
@@ -70,8 +82,8 @@ func defaultMaxConns() int {
 type connLimiter struct {
 	maxTotal, maxAddr, maxNet int
 	// maxAuthAddr and maxAuthNet bound the unauthenticated relay
-	// connections per address and network.
-	maxAuthAddr, maxAuthNet int
+	// connections per address and network, maxAuthTotal in all.
+	maxAuthAddr, maxAuthNet, maxAuthTotal int
 
 	mu      sync.Mutex
 	open    int
@@ -79,58 +91,121 @@ type connLimiter struct {
 	pendNet map[netip.Prefix]int
 	auth    map[netip.Addr]int
 	authNet map[netip.Prefix]int
+	// authBlock holds the unauthenticated relay connections of each
+	// block, oldest first; authTotal counts them all.
+	authBlock map[netip.Prefix][]*trackedConn
+	authTotal int
 
-	refusedTotal, refusedPending, refusedRelayAuth, relayAuthTimeouts atomic.Int64
+	refusedTotal, refusedPending, refusedRelayAuth, relayAuthTimeouts, relayAuthEvicted atomic.Int64
 }
 
-func newConnLimiter(total, perAddr, perNet, authPerAddr, authPerNet int) *connLimiter {
+func newConnLimiter(total, perAddr, perNet, authPerAddr, authPerNet, authTotal int) *connLimiter {
 	return &connLimiter{
-		maxTotal: total, maxAddr: perAddr, maxNet: perNet, maxAuthAddr: authPerAddr, maxAuthNet: authPerNet,
+		maxTotal: total, maxAddr: perAddr, maxNet: perNet,
+		maxAuthAddr: authPerAddr, maxAuthNet: authPerNet, maxAuthTotal: authTotal,
 		pending: map[netip.Addr]int{}, pendNet: map[netip.Prefix]int{},
-		auth: map[netip.Addr]int{}, authNet: map[netip.Prefix]int{},
+		auth: map[netip.Addr]int{}, authNet: map[netip.Prefix]int{}, authBlock: map[netip.Prefix][]*trackedConn{},
 	}
 }
 
 // enterRelayAuth counts c as an unauthenticated relay connection, or
-// reports false when its address or network holds its share.
+// reports false when its address or network holds its share, or when the
+// edge holds maxAuthTotal and c's block is already among the most
+// represented. When the edge holds maxAuthTotal and c's block has fewer,
+// c takes the place of the oldest connection of the block with the most,
+// which is closed (final check F-2).
 func (l *connLimiter) enterRelayAuth(c *trackedConn) bool {
 	if !c.addr.IsValid() {
 		return true
 	}
+	var victim *trackedConn
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.auth[c.addr] >= l.maxAuthAddr || l.authNet[c.nw] >= l.maxAuthNet {
+		l.mu.Unlock()
 		l.refusedRelayAuth.Add(1)
 		return false
 	}
+	if l.authTotal >= l.maxAuthTotal {
+		var top netip.Prefix
+		topN := 0
+		for b, conns := range l.authBlock {
+			if len(conns) > topN {
+				top, topN = b, len(conns)
+			}
+		}
+		// Evict only from a block that would still hold more than c's.
+		if topN <= len(l.authBlock[c.block])+1 {
+			l.mu.Unlock()
+			l.refusedRelayAuth.Add(1)
+			return false
+		}
+		victim = l.authBlock[top][0]
+		l.removeAuthLocked(victim)
+	}
 	l.auth[c.addr]++
 	l.authNet[c.nw]++
+	l.authBlock[c.block] = append(l.authBlock[c.block], c)
+	l.authTotal++
+	c.inAuth = true
+	l.mu.Unlock()
+	if victim != nil {
+		l.relayAuthEvicted.Add(1)
+		_ = victim.Close() // its relay handshake fails and its handler returns
+	}
 	return true
 }
 
-// leaveRelayAuth takes c out of the unauthenticated relay counts.
-func (l *connLimiter) leaveRelayAuth(c *trackedConn) {
-	if !c.addr.IsValid() {
+// removeAuthLocked takes c out of the unauthenticated relay counts.
+func (l *connLimiter) removeAuthLocked(c *trackedConn) {
+	if !c.inAuth {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	c.inAuth = false
 	if l.auth[c.addr]--; l.auth[c.addr] <= 0 {
 		delete(l.auth, c.addr)
 	}
 	if l.authNet[c.nw]--; l.authNet[c.nw] <= 0 {
 		delete(l.authNet, c.nw)
 	}
+	conns := l.authBlock[c.block]
+	for i, x := range conns {
+		if x == c {
+			conns = append(conns[:i:i], conns[i+1:]...)
+			break
+		}
+	}
+	if len(conns) == 0 {
+		delete(l.authBlock, c.block)
+	} else {
+		l.authBlock[c.block] = conns
+	}
+	l.authTotal--
+}
+
+// leaveRelayAuth takes c out of the unauthenticated relay counts (once;
+// an evicted connection is out already).
+func (l *connLimiter) leaveRelayAuth(c *trackedConn) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.removeAuthLocked(c)
 }
 
 // relayAuthCount is the unauthenticated relay connections counted.
-func (l *connLimiter) relayAuthCount() (n int) {
+func (l *connLimiter) relayAuthCount() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, v := range l.auth {
-		n += v
+	return l.authTotal
+}
+
+// sourceBlock is the block a source address counts toward in the sharing
+// of unauthenticated relay places: IPv4 /16, IPv6 /32 (an allocation).
+func sourceBlock(a netip.Addr) netip.Prefix {
+	bits := 32
+	if a.Is4() {
+		bits = 16
 	}
-	return n
+	p, _ := a.Prefix(bits)
+	return p
 }
 
 // sourceNet is the network a source address counts toward.
@@ -165,7 +240,7 @@ func (l *connLimiter) admit(c net.Conn) (*trackedConn, bool) {
 		l.pending[addr]++
 		l.pendNet[nw]++
 	}
-	return &trackedConn{Conn: c, l: l, addr: addr, nw: nw}, true
+	return &trackedConn{Conn: c, l: l, addr: addr, nw: nw, block: sourceBlock(addr)}, true
 }
 
 // established takes c out of its address's and network's counts.
@@ -211,6 +286,10 @@ type trackedConn struct {
 	// an unauthenticated relay connection (relayAuthGate); hijacked is set
 	// at the upgrade.
 	held, hijacked atomic.Bool
+	// block is the address's sourceBlock; inAuth (guarded by the limiter's
+	// mu) is whether it holds an unauthenticated relay place.
+	block  netip.Prefix
+	inAuth bool
 }
 
 func (c *trackedConn) markEstablished() { c.estOnce.Do(func() { c.l.established(c) }) }
